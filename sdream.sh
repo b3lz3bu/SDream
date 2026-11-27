@@ -1,1178 +1,1319 @@
 #!/bin/bash
 
-# SDREAM - by B3LZ3BU - rymstudio 2025 - v1.1
-# Gestisce file immagine Dreamcast per GDEMU da riga di comando
+# SDREAM - by B3LZ3BU - rymstudio 2025/2026 - v1.5.1
+# Gestisce file immagine Dreamcast per GDEMU da riga di comando (GDMenu).
+#
+# Struttura della SD prodotta (compatibile con GD MENU Card Manager):
+#   GDEMU.ini
+#   01/            GDMenu (disc.gdi + tracce; LIST.INI dentro track01.iso)
+#   02/ 03/ ...    un gioco per cartella: disc.<ext> + tracce, info.txt, name.txt
 
-set -euo pipefail  # Uscita immediata su errori, variabili non definite, pipe rotte
+set -Eeuo pipefail
 
-VERSION="1.3"
-# Risolve il path reale dell'utente anche quando lo script gira con sudo
-# sudo imposta SUDO_USER con il nome dell'utente originale
-_REAL_USER="${SUDO_USER:-$USER}"
-_REAL_HOME=$(getent passwd "$_REAL_USER" 2>/dev/null | cut -d: -f6 || echo "$HOME")
-CONFIG_DIR="$_REAL_HOME/.gdemu_mini"
+VERSION="1.5.1"
+
+# ── Percorsi ─────────────────────────────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+_REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
+_REAL_HOME="$(getent passwd "$_REAL_USER" 2>/dev/null | cut -d: -f6 || true)"
+[[ -z "$_REAL_HOME" ]] && _REAL_HOME="$HOME"
+CONFIG_DIR="${SDREAM_CONFIG_DIR:-$_REAL_HOME/.gdemu_mini}"
 CONFIG_FILE="$CONFIG_DIR/config.conf"
-SD_PATH=""
-TEMP_DIR="/tmp/gdemu_mini_$$"      # PID nel nome per file davvero temporanei
-# GAMES_LIST_FILE e' persistente tra invocazioni diverse: salvato in CONFIG_DIR
-# cosi' scan/remove/rename trovano sempre lo stesso file indipendentemente dal PID
 GAMES_LIST_FILE="$CONFIG_DIR/games_list.txt"
 
-# Colori
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
+SD_PATH=""
+MENU_ENGINE="gdmenu"
 
-# ── Pulizia automatica all'uscita ────────────────────────────────────────────
-cleanup() {
-    rm -rf "$TEMP_DIR"
-}
-trap cleanup EXIT
+# Formati riconosciuti, in ordine di preferenza
+IMAGE_EXTS=(gdi cdi mds ccd iso chd)
 
-# ── Inizializza directory ────────────────────────────────────────────────────
-mkdir -p "$CONFIG_DIR"
-mkdir -p "$TEMP_DIR"
-
-# ── Carica configurazione ────────────────────────────────────────────────────
-if [ -f "$CONFIG_FILE" ]; then
-    # shellcheck source=/dev/null
-    source "$CONFIG_FILE"
+# ── Colori (disattivati se l'output non è un terminale) ─────────────────────
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'
+    CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+else
+    RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; NC=''
 fi
 
-# ── Validazione percorsi ─────────────────────────────────────────────────────
-validate_path() {
-    local path="$1"
-    # FIX: aggiunto controllo su caratteri pericolosi aggiuntivi
-    if [[ "$path" == *".."* ]] || [[ "$path" == *"|"* ]] || \
-       [[ "$path" == *";"* ]] || [[ "$path" == *"$"* && "$path" != *"$HOME"* ]]; then
-        echo -e "${RED}Errore: Percorso non valido o potenzialmente pericoloso!${NC}" >&2
-        return 1
+# ── Messaggi ed errori ───────────────────────────────────────────────────────
+# Gli errori previsti escono con codice 3 (messaggio già stampato).
+# Qualsiasi altra uscita non-zero è un errore imprevisto: viene segnalato
+# con la riga che l'ha causato, invece di terminare in silenzio.
+EXIT_DIE=3
+_LAST_ERR=""
+
+die()  { echo -e "${RED}Errore: $*${NC}" >&2; exit "$EXIT_DIE"; }
+warn() { echo -e "${YELLOW}$*${NC}" >&2; }
+msg()  { echo -e "${CYAN}$*${NC}"; }
+ok()   { echo -e "${GREEN}$*${NC}"; }
+
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sdream.XXXXXX")"
+
+on_exit() {
+    local rc=$?
+    rm -rf "$TEMP_DIR"
+    # Se lanciato con sudo, restituisce la config all'utente reale
+    if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && -d "$CONFIG_DIR" ]]; then
+        chown -R "$SUDO_USER": "$CONFIG_DIR" 2>/dev/null || true
     fi
+    if (( rc != 0 && rc != EXIT_DIE && rc != 130 )); then
+        echo -e "${RED}Errore imprevisto (codice $rc) — ${_LAST_ERR:-causa sconosciuta}${NC}" >&2
+        echo -e "${YELLOW}Se il problema persiste, segnala questo messaggio.${NC}" >&2
+    fi
+}
+trap on_exit EXIT
+trap '_LAST_ERR="riga $LINENO: ${BASH_COMMAND%%$'"'"'\n'"'"'*}"' ERR
+trap 'echo; warn "Interrotto. Le copie incomplete verranno ripulite al prossimo avvio."; exit 130' INT TERM
+
+mkdir -p "$CONFIG_DIR"
+
+# ── Configurazione ───────────────────────────────────────────────────────────
+load_config() {
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    local v
+    v=$(sed -n 's/^SD_PATH="\(.*\)"[[:space:]]*$/\1/p' "$CONFIG_FILE" | tail -n 1)
+    [[ -n "$v" ]] && SD_PATH="$v"
+    v=$(sed -n 's/^MENU_ENGINE="\(.*\)"[[:space:]]*$/\1/p' "$CONFIG_FILE" | tail -n 1)
+    [[ "$v" == "gdmenu" || "$v" == "openmenu" ]] && MENU_ENGINE="$v"
     return 0
 }
 
-# ── Salva configurazione ─────────────────────────────────────────────────────
 save_config() {
     {
         echo "# SDREAM - Configurazione"
         echo "SD_PATH=\"$SD_PATH\""
-        echo "# Configurazione salvata il $(date)"
+        echo "MENU_ENGINE=\"$MENU_ENGINE\""
+        echo "# Salvata il $(date)"
     } > "$CONFIG_FILE"
 }
 
-# ── Formatta dimensione file ─────────────────────────────────────────────────
+load_config
+
+# ── Utility generiche ────────────────────────────────────────────────────────
 format_size() {
-    local size="$1"
+    local size="$1" unit=0
     local units=("B" "KB" "MB" "GB" "TB")
-    local unit=0
     while (( size >= 1024 && unit < 4 )); do
-        size=$(( size / 1024 ))
-        unit=$(( unit + 1 ))
+        size=$(( size / 1024 )); unit=$(( unit + 1 ))
     done
     echo "$size ${units[$unit]}"
 }
 
-# ── Verifica SD impostata ────────────────────────────────────────────────────
+# Numero cartella: 2 cifre fino a 99, poi 3 cifre. Accetta "8", "08", "008".
+format_folder_num() {
+    local n=$(( 10#$1 ))
+    if (( n < 100 )); then printf '%02d' "$n"; else printf '%03d' "$n"; fi
+}
+
+parse_num() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || die "Numero cartella non valido: '${1:-}'"
+    format_folder_num "$1"
+}
+
+# Escape dei caratteri speciali di glob per find -iname (es. "Gioco [!].cdi")
+glob_escape() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }
+
+file_size() { stat -c %s -- "$1"; }
+
+sync_sd() {
+    msg "Sincronizzazione della SD (attendere)..."
+    sync -f "$SD_PATH" 2>/dev/null || sync
+}
+
 require_sd() {
     if [[ -z "$SD_PATH" || ! -d "$SD_PATH" ]]; then
-        echo -e "${RED}Errore: SD Card non impostata! Usa prima: $0 set-sd <percorso>${NC}" >&2
-        exit 1
+        die "SD Card non impostata o non montata ('${SD_PATH:-}'). Usa: $0 set-sd <percorso>"
     fi
 }
 
-# ── Imposta SD Card ──────────────────────────────────────────────────────────
-set_sd() {
-    local path="$1"
-    validate_path "$path" || exit 1
+sd_device() { findmnt -no SOURCE -T "$SD_PATH" 2>/dev/null || true; }
 
-    if [ ! -d "$path" ]; then
-        echo -e "${RED}Errore: Il percorso '$path' non esiste o non è una directory!${NC}" >&2
-        exit 1
-    fi
-
-    SD_PATH="$path"
-    save_config
-    echo -e "${GREEN}SD Card impostata: $SD_PATH${NC}"
-    scan_sd
+sd_is_readonly() {
+    findmnt -no OPTIONS -T "$SD_PATH" 2>/dev/null | tr ',' '\n' | grep -qx ro
 }
 
-# ── Scansiona SD Card ────────────────────────────────────────────────────────
-scan_sd() {
+# Chiamata quando una scrittura sulla SD fallisce: se il kernel ha messo la SD
+# in sola lettura (filesystem FAT danneggiato) spiega come ripararla.
+sd_fail() {
+    if sd_is_readonly; then
+        local dev
+        dev=$(sd_device)
+        echo "" >&2
+        echo -e "${RED}${BOLD}La SD è in SOLA LETTURA: operazione interrotta.${NC}" >&2
+        warn "Di solito Linux lo fa da solo quando trova errori nel filesystem FAT"
+        warn "(tipicamente dopo che la SD è stata estratta senza smontarla)."
+        warn "Per ripararla:"
+        warn "  1. udisksctl unmount -b ${dev:-/dev/sdX1}"
+        warn "  2. sudo fsck.fat -n ${dev:-/dev/sdX1}     (solo controllo, non modifica nulla)"
+        warn "  3. sudo fsck.fat -a -w ${dev:-/dev/sdX1}  (riparazione)"
+        warn "  4. Estrai e reinserisci la SD, poi rilancia: $0 menu"
+        warn "In futuro usa '$0 eject' prima di estrarre la SD."
+        exit "$EXIT_DIE"
+    fi
+    die "Scrittura sulla SD fallita${1:+ ($1)}. SD piena, rimossa o danneggiata?"
+}
+
+# Per i comandi che modificano la SD
+require_sd_rw() {
     require_sd
-
-    echo -e "${CYAN}Scansione della SD Card in corso...${NC}"
-
-    # FIX: uso di processo null-separato per gestire nomi con spazi/newline in modo sicuro
-    > "$GAMES_LIST_FILE"
-
-    local folders=()
-    while IFS= read -r -d $'\0' folder; do
-        local fname
-        fname=$(basename "$folder")
-        # Ignora cartelle di sistema (Trash, spotlight, ecc.)
-        [[ "$fname" == .* ]] && continue
-        [[ "$fname" == "System Volume Information" ]] && continue
-        [[ "$fname" == "RECYCLER" || "$fname" == '$RECYCLE.BIN' ]] && continue
-        folders+=("$folder")
-    done < <(find "$SD_PATH" -maxdepth 1 -mindepth 1 -type d -print0 | sort -z)
-
-    local total_folders=${#folders[@]}
-    local current=0
-
-    for folder in "${folders[@]}"; do
-        current=$(( current + 1 ))
-        local folder_name
-        folder_name=$(basename "$folder")
-
-        echo -ne "${CYAN}Scansione ($current/$total_folders): $folder_name        ${NC}\r"
-
-        # Determina numero cartella
-        local folder_num=999
-        if [[ "$folder_name" =~ ^[0-9]+$ ]]; then
-            folder_num="$folder_name"
-        fi
-
-        # FIX: ricerca file con find null-safe, priorità su .gdi
-        local game_file=""
-        local game_type="N/A"
-        for ext in gdi cdi iso ccd mds chd; do
-            local found
-            found=$(find "$folder" -maxdepth 1 -iname "*.$ext" -print -quit 2>/dev/null)
-            if [[ -n "$found" ]]; then
-                game_file="$found"
-                game_type="${ext^^}"
-                break
-            fi
-        done
-
-        if [[ -n "$game_file" ]]; then
-            local game_title
-            game_title=$(basename "$game_file" | sed 's/\.[^.]*$//')
-
-            # Legge titolo da info.txt se presente
-            if [[ -f "$folder/info.txt" ]]; then
-                local t
-                t=$(grep -i "^Title:" "$folder/info.txt" | sed 's/^Title:[[:space:]]*//i' | head -1)
-                [[ -n "$t" ]] && game_title="$t"
-            fi
-
-            local folder_size
-            folder_size=$(du -sk "$folder" | awk '{print $1}')
-            folder_size=$(( folder_size * 1024 ))
-            local size_str
-            size_str=$(format_size "$folder_size")
-
-            # FIX: pipe nei campi del record sostituita con carattere sicuro
-            printf '%s|%s|%s|%s|%s|%s|%s\n' \
-                "$folder_num" "$folder" "$game_title" "$game_type" \
-                "$folder_size" "$size_str" "$game_file" >> "$GAMES_LIST_FILE"
-        fi
-    done
-
-    local game_count
-    game_count=$(wc -l < "$GAMES_LIST_FILE")
-    echo -e "\n${GREEN}Trovati $game_count giochi nella SD Card.${NC}"
+    sd_is_readonly && sd_fail
+    [[ -w "$SD_PATH" ]] || die "Non ho i permessi di scrittura su '$SD_PATH'."
 }
 
-# ── Elenca giochi ────────────────────────────────────────────────────────────
-list_games() {
-    if [[ ! -f "$GAMES_LIST_FILE" || ! -s "$GAMES_LIST_FILE" ]]; then
-        echo -e "${YELLOW}Nessun gioco trovato. Esegui prima: $0 scan${NC}"
+require_tool() {
+    command -v "$1" &>/dev/null || die "'$1' non trovato. Installa con: sudo apt install ${2:-$1}"
+}
+
+# Cerca un file di supporto (es. gdmenu.tar.gz) nella cartella dello script,
+# nella directory corrente o nella cartella di configurazione.
+find_asset() {
+    local name="$1" dir
+    for dir in "$SCRIPT_DIR" "$PWD" "$CONFIG_DIR"; do
+        [[ -f "$dir/$name" ]] && { echo "$dir/$name"; return 0; }
+    done
+    return 1
+}
+
+# ── info.txt: lettura/scrittura sicura di campi "Chiave: valore" ────────────
+info_get() {
+    local f="$1/info.txt"
+    [[ -f "$f" ]] || return 0
+    K="$2" awk '
+        BEGIN { k = tolower(ENVIRON["K"]) }
+        { sub(/\r$/, "")
+          i = index($0, ":")
+          if (i > 0 && tolower(substr($0, 1, i - 1)) == k) {
+              v = substr($0, i + 1); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+              print v; exit } }' "$f"
+}
+
+info_set() {
+    local f="$1/info.txt"
+    if [[ ! -f "$f" ]]; then
+        { : > "$f"; } 2>/dev/null || sd_fail "$f"
+    fi
+    K="$2" V="$3" awk '
+        BEGIN { k = tolower(ENVIRON["K"]); done = 0 }
+        { sub(/\r$/, "")
+          i = index($0, ":")
+          if (i > 0 && tolower(substr($0, 1, i - 1)) == k) {
+              if (!done) { print ENVIRON["K"] ": " ENVIRON["V"]; done = 1 }
+              next }
+          print }
+        END { if (!done) print ENVIRON["K"] ": " ENVIRON["V"] }' "$f" > "$f.tmp" 2>/dev/null \
+        || { rm -f "$f.tmp" 2>/dev/null; sd_fail "$f"; }
+    mv -f "$f.tmp" "$f" 2>/dev/null || sd_fail "$f"
+}
+
+write_name_txt() { printf '%s' "$2" > "$1/name.txt" 2>/dev/null || sd_fail "$1/name.txt"; }
+
+# Titolo "di comodo" non valido (nomi generici prodotti da versioni precedenti)
+is_generic_title() {
+    local t="${1,,}"
+    [[ -z "$t" || "$t" =~ ^disc(\.[a-z0-9]+)?$ || "$t" =~ ^game\ ?[0-9]*$ || "$t" =~ ^track[0-9]*$ ]]
+}
+
+# "Sonic Adventure (USA) [!].cdi" → "Sonic Adventure"
+clean_title() {
+    local t="$1"
+    t="${t%.*}"
+    t=$(printf '%s' "$t" | sed -e 's/([^)]*)//g' -e 's/\[[^]]*\]//g' -e 's/_/ /g' \
+                               -e 's/[[:space:]]\+/ /g' -e 's/^[[:space:]._-]*//' -e 's/[[:space:]._-]*$//')
+    printf '%s' "$t"
+}
+
+# Chiave di confronto: solo lettere e cifre minuscole
+title_key() { printf '%s' "${1,,}" | tr -cd 'a-z0-9'; }
+
+# Il titolo può essere sostituito da quello ufficiale dell'IP.BIN?
+# Sì se è generico o se è stato ricavato dal nome del file (anche dalle
+# versioni precedenti di SDream). Mai se impostato a mano con 'rename'.
+is_replaceable_title() {
+    local dir="$1" t="$2" src orig k
+    is_generic_title "$t" && return 0
+    src=$(info_get "$dir" TitleSource)
+    [[ "$src" == "manuale" || "$src" == "ipbin" ]] && return 1
+    [[ "$src" == "file" ]] && return 0
+    orig=$(info_get "$dir" Original)
+    [[ -n "$orig" ]] || return 1
+    k=$(title_key "$t")
+    [[ "$k" == "$(title_key "${orig%.*}")" || "$k" == "$(title_key "$(clean_title "$orig")")" ]]
+}
+
+region_from_name() {
+    local n="${1,,}" r=""
+    [[ "$n" =~ \((japan|jap|jpn|j)\) || "$n" =~ \(.*japan.*\) ]] && r+="J"
+    [[ "$n" =~ \((usa|us|u|ntsc-u)\) || "$n" =~ \(.*usa.*\) ]] && r+="U"
+    [[ "$n" =~ \((europe|eur|pal|e)\) || "$n" =~ \(.*europe.*\) ]] && r+="E"
+    echo "${r:-JUE}"
+}
+
+# ── Elenco cartelle gioco sulla SD (solo nomi numerici, ordinati) ───────────
+list_game_dirs() {
+    find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null \
+        | awk '/^[0-9]+$/' | sort -n
+}
+
+# Immagine principale di una cartella (preferisce disc.*)
+find_image_in_dir() {
+    local dir="$1" ext f
+    for ext in "${IMAGE_EXTS[@]}"; do
+        f=$(find "$dir" -maxdepth 1 -type f -iname "disc.$ext" -print -quit 2>/dev/null)
+        [[ -n "$f" ]] && { echo "$f"; return 0; }
+    done
+    for ext in "${IMAGE_EXTS[@]}"; do
+        f=$(find "$dir" -maxdepth 1 -type f -iname "*.$ext" -print 2>/dev/null | sort | head -n 1)
+        [[ -n "$f" ]] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+get_next_number() {
+    local max=1 d n
+    while IFS= read -r d; do
+        n=$(( 10#$d )); (( n > max )) && max=$n
+    done < <(list_game_dirs)
+    n=$(( max + 1 ))
+    while [[ -e "$SD_PATH/$(format_folder_num "$n")" ]]; do n=$(( n + 1 )); done
+    echo "$n"
+}
+
+# ── Parsing GDI ──────────────────────────────────────────────────────────────
+# Stampa una riga per traccia: num|lba|tipo|settore|percorso_reale|offset|nome_originale
+# Gestisce nomi tra virgolette con spazi e differenze maiuscole/minuscole.
+gdi_tracks() {
+    local gdi="$1" dir line
+    dir=$(dirname "$gdi")
+    local re='^[[:space:]]*([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+("[^"]*"|[^[:space:]]+)[[:space:]]+(-?[0-9]+)'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ $re ]] || continue
+        local name="${BASH_REMATCH[5]}" path
+        name="${name#\"}"; name="${name%\"}"
+        if [[ "$name" == /* ]]; then path="$name"; else path="$dir/$name"; fi
+        if [[ ! -f "$path" ]]; then
+            local alt
+            alt=$(find "$dir" -maxdepth 1 -type f -iname "$(glob_escape "$(basename "$name")")" -print -quit 2>/dev/null)
+            [[ -n "$alt" ]] && path="$alt"
+        fi
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" \
+            "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "$path" "${BASH_REMATCH[6]}" "$name"
+    done < <(tail -n +2 "$gdi")
+}
+
+# File companion con lo stesso nome base (es. Gioco.ccd → Gioco.img)
+find_companion() {
+    local src="$1" ext="$2" base f
+    base=$(basename "${src%.*}")
+    f=$(find "$(dirname "$src")" -maxdepth 1 -type f -iname "$(glob_escape "$base").$ext" -print -quit 2>/dev/null)
+    [[ -n "$f" ]] && { echo "$f"; return 0; }
+    return 1
+}
+
+# Tutti i file che compongono un'immagine sorgente (per dimensione/spazio)
+source_files() {
+    local src="$1" ext="${1##*.}" f
+    echo "$src"
+    case "${ext,,}" in
+        gdi) gdi_tracks "$src" | cut -d'|' -f5 ;;
+        ccd) for e in img sub; do find_companion "$src" "$e" || true; done ;;
+        mds) find_companion "$src" mdf || true ;;
+    esac
+}
+
+source_total_size() {
+    local total=0 f
+    while IFS= read -r f; do
+        [[ -f "$f" ]] && total=$(( total + $(file_size "$f") ))
+    done < <(source_files "$1")
+    echo "$total"
+}
+
+# ── Lettura metadati IP.BIN ──────────────────────────────────────────────────
+# File che contiene l'IP.BIN per una cartella gioco
+ipbin_source() {
+    local dir="$1" img ext
+    img=$(find_image_in_dir "$dir") || return 1
+    ext="${img##*.}"; ext="${ext,,}"
+    case "$ext" in
+        gdi)
+            # Prima traccia dati nell'area high-density (LBA >= 45000)
+            local num lba type sec path rest
+            while IFS='|' read -r num lba type sec path rest; do
+                if [[ "$type" == "4" ]] && (( lba >= 45000 )) && [[ -f "$path" ]]; then
+                    echo "$path"; return 0
+                fi
+            done < <(gdi_tracks "$img")
+            return 1 ;;
+        ccd) find_companion "$img" img ;;
+        mds) find_companion "$img" mdf ;;
+        cdi|iso) echo "$img" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Stampa KEY=valore (TITLE, REGION, VGA, VERSION, DATE, DISC, PRODUCT).
+# Non stampa nulla se l'IP.BIN non viene trovato. Esce sempre con 0.
+read_ipbin() {
+    local src
+    src=$(ipbin_source "$1") || return 0
+    python3 -I - "$src" << 'PYEOF' || true
+import re, sys
+
+MAGIC = b'SEGA SEGAKATANA '
+CHUNK = 4 * 1024 * 1024
+NOTICE = 96 * 1024 * 1024     # nei CDI l'IP.BIN può trovarsi dopo centinaia di MB di audio
+
+hdr = None
+try:
+    with open(sys.argv[1], 'rb') as f:
+        pos, tail = 0, b''
+        while True:
+            if pos == NOTICE:
+                print('    (IP.BIN dopo le tracce audio: lettura completa del file, attendere...)',
+                      file=sys.stderr, flush=True)
+            block = f.read(CHUNK)
+            if not block:
+                break
+            data = tail + block
+            i = data.find(MAGIC)
+            if i >= 0:
+                f.seek(pos - len(tail) + i)
+                hdr = f.read(256)
+                break
+            tail = data[-32:]
+            pos += len(block)
+except OSError:
+    sys.exit(0)
+
+if not hdr or len(hdr) < 256:
+    sys.exit(0)
+
+def field(a, n):
+    return hdr[a:a + n].decode('ascii', errors='replace').strip()
+
+title = ''.join(c for c in field(0x80, 128) if c.isprintable()).strip()
+area = field(0x30, 8).replace(' ', '')
+region = ''.join(r for r in 'JUE' if r in area) or 'JUE'
+try:
+    vga = 1 if int(field(0x38, 8)[:7], 16) & 0x10 else 0
+except ValueError:
+    vga = 1
+m = re.search(r'(\d+)/(\d+)', field(0x20, 16))
+disc = f'{m.group(1)}/{m.group(2)}' if m else '1/1'
+
+print(f'TITLE={title}')
+print(f'REGION={region}')
+print(f'VGA={vga}')
+print(f'VERSION={field(0x4A, 6)}')
+print(f'DATE={field(0x50, 8)}')
+print(f'DISC={disc}')
+print(f'PRODUCT={field(0x40, 10)}')
+PYEOF
+}
+
+# Legge l'IP.BIN e salva i metadati in info.txt.
+#   $2 = "force" sovrascrive anche il titolo; altrimenti solo se generico.
+# Ritorna 0 se l'IP.BIN è stato letto.
+apply_ipbin() {
+    local dir="$1" mode="${2:-}" k v found=1
+    local -A meta=()
+    while IFS='=' read -r k v; do
+        [[ -n "$k" ]] && meta["$k"]="$v" && found=0
+    done < <(read_ipbin "$dir")
+
+    if (( found == 0 )); then
+        local cur
+        cur=$(info_get "$dir" Title)
+        if [[ -n "${meta[TITLE]:-}" ]] && { [[ "$mode" == "force" ]] || is_replaceable_title "$dir" "$cur"; }; then
+            info_set "$dir" Title "${meta[TITLE]}"
+            info_set "$dir" TitleSource "ipbin"
+        fi
+        info_set "$dir" Region  "${meta[REGION]:-JUE}"
+        info_set "$dir" VGA     "${meta[VGA]:-1}"
+        info_set "$dir" Version "${meta[VERSION]:-}"
+        info_set "$dir" Date    "${meta[DATE]:-}"
+        info_set "$dir" Disc    "${meta[DISC]:-1/1}"
+        info_set "$dir" Product "${meta[PRODUCT]:-}"
+        if [[ -n "${meta[PRODUCT]:-}" ]]; then
+            printf '%s' "${meta[PRODUCT]}" > "$dir/serial.txt" 2>/dev/null || sd_fail "$dir/serial.txt"
+        fi
+        info_set "$dir" IPBin "read $(date +%Y-%m-%d)"
+    else
+        local orig cur
+        orig=$(info_get "$dir" Original)
+        if [[ -z "$(info_get "$dir" Region)" ]]; then
+            info_set "$dir" Region "$(region_from_name "$orig")"
+        fi
+        # Titolo ricavato dal nome file: almeno ripulito da (USA), [!], [DCCM]...
+        cur=$(info_get "$dir" Title)
+        if [[ -n "$orig" ]] && ! is_generic_title "$cur" && is_replaceable_title "$dir" "$cur"; then
+            local clean
+            clean=$(clean_title "$orig")
+            if ! is_generic_title "$clean"; then
+                info_set "$dir" Title "$clean"
+                info_set "$dir" TitleSource "file"
+            fi
+        fi
+        info_set "$dir" IPBin "not found"
+    fi
+    return $found
+}
+
+# Garantisce che la cartella abbia metadati (letti una sola volta)
+# "none" = scritto dalla prima 1.5, che cercava l'IP.BIN solo nei primi 96 MB:
+# va ritentato. Le cartelle lette prima della 1.5.1 con titolo preso dal nome
+# file vengono rilette una volta per prendere il titolo ufficiale.
+ensure_metadata() {
+    local dir="$1" ip
+    ip=$(info_get "$dir" IPBin)
+    if [[ -z "$ip" || "$ip" == "none" ]]; then
+        apply_ipbin "$dir" || true
+    elif [[ "$ip" == read* && -z "$(info_get "$dir" TitleSource)" ]] \
+         && is_replaceable_title "$dir" "$(info_get "$dir" Title)"; then
+        apply_ipbin "$dir" || true
+    fi
+    return 0
+}
+
+# Titolo da mostrare per una cartella (info.txt → name.txt → Original → Game NN)
+game_title() {
+    local dir="$1" t
+    t=$(info_get "$dir" Title)
+    if is_generic_title "$t" && [[ -f "$dir/name.txt" ]]; then
+        t=$(head -n 1 "$dir/name.txt" | tr -d '\r\n')
+    fi
+    if is_generic_title "$t"; then
+        t=$(clean_title "$(info_get "$dir" Original)")
+    fi
+    is_generic_title "$t" && t="Game $(basename "$dir")"
+    printf '%s' "$t"
+}
+
+# Titolo valido per LIST.INI: ASCII stampabile, maiuscolo, max 32 caratteri
+menu_title() {
+    local t
+    t=$(printf '%s' "$1" | iconv -f utf-8 -t ascii//TRANSLIT 2>/dev/null || printf '%s' "$1")
+    t=$(printf '%s' "$t" | tr -cd "A-Za-z0-9 .,:!?&'()+_-" | tr '[:lower:]' '[:upper:]' \
+        | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //' -e 's/ $//')
+    printf '%s' "${t:0:32}"
+}
+
+# ── Importazione di un'immagine in una cartella ─────────────────────────────
+# Copia l'immagine con i nomi normalizzati richiesti da GDEMU:
+#   GDI → disc.gdi + trackNN.ext (il .gdi viene riscritto)
+#   CCD → disc.ccd + disc.img (+ disc.sub)
+#   MDS → disc.mds + disc.mdf
+#   CDI/ISO → disc.cdi / disc.iso
+# NB: chiamata dentro un "if", quindi ogni errore va gestito esplicitamente.
+copy_file() {
+    echo "  → $(basename "$2")  ($(format_size "$(file_size "$1")"))"
+    cp -- "$1" "$2"
+}
+
+import_gdi() {
+    local gdi="$1" dest="$2" count n=0
+    count=$(head -n 1 "$gdi" | tr -d '\r[:space:]')
+    [[ "$count" =~ ^[0-9]+$ ]] || { warn "  File GDI non valido: $(basename "$gdi")"; return 1; }
+
+    local out="$dest/disc.gdi"
+    printf '%s\r\n' "$count" > "$out" || return 1
+
+    local num lba type sec path off orig
+    while IFS='|' read -r num lba type sec path off orig; do
+        if [[ ! -f "$path" ]]; then
+            warn "  Traccia mancante: $orig"
+            return 1
+        fi
+        local ext="${orig##*.}" newname
+        ext="${ext,,}"
+        newname=$(printf 'track%02d.%s' "$(( 10#$num ))" "$ext")
+        copy_file "$path" "$dest/$newname" || return 1
+        printf '%s %s %s %s %s %s\r\n' "$num" "$lba" "$type" "$sec" "$newname" "$off" >> "$out" || return 1
+        n=$(( n + 1 ))
+    done < <(gdi_tracks "$gdi")
+
+    if (( n != count )); then
+        warn "  Il GDI dichiara $count tracce ma ne sono state trovate $n."
+        return 1
+    fi
+}
+
+import_image() {
+    local src="$1" dest="$2" ext f
+    ext="${src##*.}"; ext="${ext,,}"
+    case "$ext" in
+        gdi)
+            import_gdi "$src" "$dest" ;;
+        cdi|iso)
+            copy_file "$src" "$dest/disc.$ext" ;;
+        ccd)
+            f=$(find_companion "$src" img) || { warn "  File .img associato non trovato."; return 1; }
+            copy_file "$src" "$dest/disc.ccd" || return 1
+            copy_file "$f" "$dest/disc.img" || return 1
+            if f=$(find_companion "$src" sub); then copy_file "$f" "$dest/disc.sub" || return 1; fi ;;
+        mds)
+            f=$(find_companion "$src" mdf) || { warn "  File .mdf associato non trovato."; return 1; }
+            copy_file "$src" "$dest/disc.mds" || return 1
+            copy_file "$f" "$dest/disc.mdf" || return 1 ;;
+        *)
+            warn "  Formato non supportato: .$ext"; return 1 ;;
+    esac
+}
+
+# Indice dei giochi già presenti (Original + dimensione) per evitare doppioni
+declare -A DUP_INDEX=()
+build_dup_index() {
+    DUP_INDEX=()
+    local d orig size
+    while IFS= read -r d; do
+        [[ "$d" == "01" ]] && continue
+        orig=$(info_get "$SD_PATH/$d" Original)
+        size=$(info_get "$SD_PATH/$d" Size)
+        [[ -n "$orig" && -n "$size" ]] && DUP_INDEX["$orig|$size"]="$d"
+    done < <(list_game_dirs)
+    return 0
+}
+
+# Aggiunge un singolo gioco. Ritorna 0 = aggiunto, 1 = errore, 2 = saltato
+add_one() {
+    local src="$1" filename ext size
+    filename=$(basename "$src")
+    ext="${filename##*.}"; ext="${ext,,}"
+
+    if [[ "$ext" == "chd" ]]; then
+        warn "  GDEMU non supporta il formato CHD: '$filename' saltato."
+        warn "  Convertilo prima in GDI con: chdman extractcd -i \"$filename\" -o disc.gdi"
         return 1
     fi
 
+    size=$(source_total_size "$src")
+    if [[ -n "${DUP_INDEX["$filename|$size"]:-}" ]]; then
+        warn "  Già presente nella cartella ${DUP_INDEX["$filename|$size"]}, salto."
+        return 2
+    fi
+
+    local avail
+    avail=$(df -B1 --output=avail "$SD_PATH" | tail -n 1 | tr -d ' ')
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( size + 1048576 > avail )); then
+        warn "  Spazio insufficiente sulla SD: servono $(format_size "$size"), liberi $(format_size "$avail")."
+        return 1
+    fi
+
+    local num folder tmp
+    num=$(get_next_number)
+    folder=$(format_folder_num "$num")
+    # Si copia in una cartella nascosta e la si rinomina solo a copia completata:
+    # un'interruzione non lascia mai un gioco "a metà" visibile a GDEMU.
+    tmp="$SD_PATH/.sdream_tmp_$folder"
+    rm -rf -- "$tmp"
+    mkdir -p -- "$tmp" || return 1
+
+    if ! import_image "$src" "$tmp"; then
+        rm -rf -- "$tmp" 2>/dev/null || true
+        sd_is_readonly && sd_fail
+        return 1
+    fi
+
+    {
+        echo "Title: "
+        echo "Original: $filename"
+        echo "Type: ${ext^^}"
+        echo "Size: $size"
+        echo "Added: $(date '+%Y-%m-%d %H:%M')"
+    } > "$tmp/info.txt"
+
+    apply_ipbin "$tmp" || true    # senza IP.BIN la regione viene dal nome file
+    local title
+    title=$(info_get "$tmp" Title)
+    if is_generic_title "$title"; then
+        title=$(clean_title "$filename")
+        # Nomi generici (es. "disc.gdi"): usa il nome della cartella sorgente
+        is_generic_title "$title" && title=$(clean_title "$(basename "$(dirname "$src")").x")
+        is_generic_title "$title" && title="Game $folder"
+        info_set "$tmp" Title "$title"
+        info_set "$tmp" TitleSource "file"
+    fi
+    write_name_txt "$tmp" "$title"
+
+    mv -- "$tmp" "$SD_PATH/$folder" || { rm -rf -- "$tmp"; return 1; }
+    DUP_INDEX["$filename|$size"]="$folder"
+    ok "  ✓ $folder: $title"
+    return 0
+}
+
+# ── Recupero operazioni interrotte ───────────────────────────────────────────
+recover_pending() {
+    local p name target
+    while IFS= read -r -d '' p; do
+        name=$(basename "$p")
+        case "$name" in
+            .sdream_tmp_*)
+                warn "Rimuovo copia incompleta di un'operazione interrotta: $name"
+                rm -rf -- "$p" ;;
+            .sdream_reorder_*)
+                target="${name#.sdream_reorder_}"
+                if [[ ! -e "$SD_PATH/$target" ]]; then
+                    mv -- "$p" "$SD_PATH/$target"
+                    warn "Ripristinata cartella $target da un riordino interrotto."
+                else
+                    warn "Attenzione: '$name' non ripristinabile ($target esiste già). Verifica a mano."
+                fi ;;
+        esac
+    done < <(find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -name '.sdream_*' -print0 2>/dev/null)
+    return 0
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  COMANDI
+# ═════════════════════════════════════════════════════════════════════════════
+
+set_sd() {
+    local path="${1%/}"
+    [[ -d "$path" ]] || die "Il percorso '$path' non esiste o non è una directory."
+    path=$(readlink -f "$path")
+    SD_PATH="$path"
+    save_config
+    ok "SD Card impostata: $SD_PATH"
+    local fs
+    fs=$(findmnt -no FSTYPE -T "$SD_PATH" 2>/dev/null || true)
+    if [[ -n "$fs" && "$fs" != "vfat" && "$fs" != "msdos" ]]; then
+        warn "Attenzione: il filesystem è '$fs'. GDEMU richiede una SD formattata in FAT32."
+    fi
+    scan_sd
+}
+
+set_menu_engine() {
+    local engine="${1:-}"
+    [[ "$engine" == "gdmenu" || "$engine" == "openmenu" ]] || die "Engine non valido. Usa 'gdmenu' oppure 'openmenu'."
+    MENU_ENGINE="$engine"
+    save_config
+    ok "Menu engine impostato a: $engine"
+    [[ "$engine" == "openmenu" ]] && openmenu_warning
+    return 0
+}
+
+openmenu_warning() {
+    warn "ATTENZIONE: il supporto OpenMenu è sperimentale e NON ancora funzionante."
+    warn "OpenMenu legge la lista giochi (OPENMENU.INI) dal proprio disco nella cartella 01,"
+    warn "che SDream non è ancora in grado di rigenerare: i giochi non comparirebbero nel menu."
+    warn "Per un uso reale torna a GDMenu con: $0 set-menu gdmenu"
+}
+
+scan_sd() {
+    require_sd
+    local quiet="${1:-}"
+    [[ -z "$quiet" ]] && msg "Scansione della SD Card in corso..."
+
+    local tmp_list="$TEMP_DIR/games_list"
+    : > "$tmp_list"
+
+    local d dir img type title size
+    while IFS= read -r d; do
+        dir="$SD_PATH/$d"
+        img=$(find_image_in_dir "$dir") || continue
+        type="${img##*.}"; type="${type^^}"
+        if [[ "$d" == "01" ]]; then
+            title="[MENU] $(head -n 1 "$dir/name.txt" 2>/dev/null | tr -d '\r\n' || true)"
+        else
+            title=$(game_title "$dir")
+        fi
+        size=$(du -sk "$dir" | awk '{print $1 * 1024}')
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$d" "$dir" "$title" "$type" \
+            "$size" "$(format_size "$size")" "$img" >> "$tmp_list"
+    done < <(list_game_dirs)
+
+    cp "$tmp_list" "$GAMES_LIST_FILE"
+
+    local pending
+    pending=$(find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -name '.sdream_*' 2>/dev/null | wc -l)
+    (( pending > 0 )) && warn "Trovate $pending cartelle di operazioni interrotte: verranno sistemate al prossimo 'add', 'reorder' o 'menu'."
+
+    if [[ -z "$quiet" ]]; then
+        local count
+        count=$(awk -F'|' '$1 != "01"' "$GAMES_LIST_FILE" | wc -l)
+        ok "Trovati $count giochi nella SD Card."
+    fi
+    return 0
+}
+
+list_games() {
+    scan_sd quiet
+    if [[ ! -s "$GAMES_LIST_FILE" ]]; then
+        warn "Nessun gioco trovato sulla SD."
+        return 0
+    fi
     echo ""
     printf "${BOLD}${CYAN}%-5s %-42s %-10s %-6s${NC}\n" "#" "TITOLO" "DIM." "TIPO"
     printf '%0.s─' {1..67}; echo ""
-
+    local number path title type size size_str file count=0
     while IFS='|' read -r number path title type size size_str file; do
         printf "%-5s %-42s %-10s %-6s\n" "$number" "${title:0:40}" "$size_str" "$type"
-    done < <(sort -t'|' -k1,1n "$GAMES_LIST_FILE")
-
+        [[ "$number" != "01" ]] && count=$(( count + 1 ))
+    done < "$GAMES_LIST_FILE"
     echo ""
-    local count
-    count=$(wc -l < "$GAMES_LIST_FILE")
-    echo -e "${GREEN}Totale: $count giochi${NC}"
+    ok "Totale: $count giochi"
+    local free
+    free=$(df -h --output=avail "$SD_PATH" 2>/dev/null | tail -n 1 | tr -d ' ' || true)
+    [[ -n "$free" ]] && msg "Spazio libero sulla SD: $free"
+    return 0
 }
 
-# ── Helper: prossimo numero disponibile ─────────────────────────────────────
-get_next_number() {
-    local next=2  # 01 riservata per GDMenu
-    if [[ -f "$GAMES_LIST_FILE" ]]; then
-        while IFS='|' read -r num _rest; do
-            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= next )); then
-                next=$(( num + 1 ))
-            fi
-        done < "$GAMES_LIST_FILE"
-    fi
-    # FIX: controlla anche le cartelle fisiche sulla SD per sicurezza
-    while [[ -d "$SD_PATH/$(printf '%02d' $next)" ]]; do
-        next=$(( next + 1 ))
-    done
-    echo "$next"
-}
-
-# ── Copia tracce GDI ─────────────────────────────────────────────────────────
-copy_gdi_tracks() {
-    local gdi_file="$1"
-    local dest_folder="$2"
-    local source_dir
-    source_dir=$(dirname "$gdi_file")
-
-    local track_count
-    track_count=$(head -n 1 "$gdi_file" | tr -d '\r\n')
-
-    if ! [[ "$track_count" =~ ^[0-9]+$ ]]; then
-        echo -e "${YELLOW}  Attenzione: impossibile leggere il numero di tracce GDI.${NC}"
-        return 1
-    fi
-
-    echo "  Copia delle $track_count tracce GDI..."
-
-    local line_number=0
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line_number=$(( line_number + 1 ))
-        [[ $line_number -eq 1 ]] && continue  # salta header
-
-        # FIX: il campo 5 del GDI è il nome file (con possibili virgolette)
-        local track_file
-        track_file=$(echo "$line" | awk '{print $5}' | tr -d '"')
-
-        if [[ -n "$track_file" ]]; then
-            local track_path
-            if [[ "$track_file" == /* ]]; then
-                track_path="$track_file"
-            else
-                track_path="$source_dir/$track_file"
-            fi
-
-            if [[ -f "$track_path" ]]; then
-                echo "  → $(basename "$track_path")"
-                cp "$track_path" "$dest_folder/"
-            else
-                echo -e "${YELLOW}  Traccia non trovata: $track_path${NC}"
-            fi
-        fi
-
-        [[ $line_number -gt $(( track_count + 1 )) ]] && break
-    done < "$gdi_file"
-}
-
-# ── Aggiungi un gioco ────────────────────────────────────────────────────────
 add_game() {
-    require_sd
-
+    require_sd_rw
     local file="$1"
-    local numbered="${2:-true}"  # FIX: default true, GDEMU richiede cartelle numerate
+    [[ -f "$file" ]] || die "File non trovato: '$file'"
+    file=$(readlink -f "$file")
+    recover_pending
+    build_dup_index
 
-    validate_path "$file" || return 1
-
-    if [[ -z "$file" || ! -f "$file" ]]; then
-        echo -e "${RED}Errore: File non valido: '$file'${NC}" >&2
-        return 1
-    fi
-
-    local filename extension basename_no_ext
-    filename=$(basename "$file")
-    extension="${filename##*.}"
-    basename_no_ext="${filename%.*}"
-
-    echo -e "${CYAN}Aggiunta di '$filename'...${NC}"
-
-    local folder_name
-    if [[ "$numbered" == "true" ]]; then
-        local next
-        next=$(get_next_number)
-        folder_name=$(printf "%02d" "$next")
-    else
-        folder_name="$basename_no_ext"
-    fi
-
-    local dest_folder="$SD_PATH/$folder_name"
-
-    # FIX: se la cartella esiste già, non sovrascrivere silenziosamente
-    if [[ -d "$dest_folder" ]]; then
-        echo -e "${RED}Errore: La cartella '$dest_folder' esiste già!${NC}" >&2
-        return 1
-    fi
-
-    mkdir -p "$dest_folder"
-
-    # Copia il file principale come disc.<ext>
-    cp "$file" "$dest_folder/disc.${extension,,}"
-    echo "  → disc.${extension,,}"
-
-    local base_path="${file%.*}"
-
-    case "${extension,,}" in
-        ccd)
-            for ext in img sub; do
-                [[ -f "$base_path.$ext" ]] && cp "$base_path.$ext" "$dest_folder/" && echo "  → $base_path.$ext"
-            done
-            ;;
-        mds)
-            [[ -f "$base_path.mdf" ]] && cp "$base_path.mdf" "$dest_folder/" && echo "  → $base_path.mdf"
-            ;;
-        gdi)
-            copy_gdi_tracks "$file" "$dest_folder"
-            # FIX: aggiorna il .gdi copiato per usare percorsi relativi
-            cp "$file" "$dest_folder/disc.gdi"
-            ;;
-    esac
-
-    # Crea info.txt
-    {
-        echo "Title: $basename_no_ext"
-        echo "Original: $filename"
-        echo "Type: ${extension^^}"
-        echo "Added: $(date)"
-    } > "$dest_folder/info.txt"
-
-    echo -e "${GREEN}Gioco aggiunto con successo nella cartella '$folder_name'!${NC}"
-
-    update_gdmenu_list
-    scan_sd
+    msg "Aggiunta di '$(basename "$file")'..."
+    local rc=0
+    add_one "$file" || rc=$?
+    (( rc == 1 )) && die "Impossibile aggiungere il gioco."
+    (( rc == 0 )) && update_menu
+    sync_sd
+    scan_sd quiet
+    return 0
 }
 
-# ── Aggiungi giochi da una cartella ─────────────────────────────────────────
-#
-# Gestisce due layout sorgente:
-#   A) File flat nella root:  /sorgente/SonicAdventure.cdi
-#   B) Sottocartelle per gioco: /sorgente/Gauntlet Legends/game.cdi
-#
-# I due casi vengono rilevati automaticamente e non si duplicano.
-# ─────────────────────────────────────────────────────────────────────────────
 add_folder() {
-    require_sd
+    require_sd_rw
+    local source_dir="${1%/}"
+    [[ -d "$source_dir" ]] || die "Cartella sorgente non valida: '$source_dir'"
+    source_dir=$(readlink -f "$source_dir")
+    local sd_real
+    sd_real=$(readlink -f "$SD_PATH")
 
-    local source_dir="$1"
-    local numbered="${2:-true}"
+    recover_pending
+    msg "Analisi di '$source_dir'..."
 
-    validate_path "$source_dir" || return 1
+    local -a found=() units=()
+    local f
+    mapfile -d '' found < <(find "$source_dir" -type f \( \
+        -iname '*.gdi' -o -iname '*.cdi' -o -iname '*.iso' -o \
+        -iname '*.ccd' -o -iname '*.mds' -o -iname '*.chd' \) -print0 | sort -zV)
 
-    if [[ -z "$source_dir" || ! -d "$source_dir" ]]; then
-        echo -e "${RED}Errore: Cartella sorgente non valida!${NC}" >&2
-        return 1
-    fi
-
-    echo -e "${CYAN}Analisi della struttura in '$source_dir'...${NC}"
-
-    # ── Raccoglie le "unità di gioco" da processare ──────────────────────────
-    # Un'unità è o un file immagine nella root, oppure una sottocartella che
-    # contiene almeno un file immagine.  Le due liste si escludono a vicenda:
-    # se un file sta in una sottocartella viene contato con la sua cartella,
-    # NON come file singolo.
-
-    local -a units_type=()   # "file" o "dir"
-    local -a units_path=()   # percorso assoluto
-
-    # Prima: sottocartelle con almeno un immagine dentro (qualsiasi profondità)
-    local -A subdir_seen=()
-    while IFS= read -r -d $'\0' imgfile; do
-        local subdir
-        subdir=$(dirname "$imgfile")
-        # Risali fino al figlio diretto di source_dir
-        while [[ "$(dirname "$subdir")" != "$source_dir" && "$subdir" != "$source_dir" ]]; do
-            subdir=$(dirname "$subdir")
-        done
-        if [[ "$subdir" != "$source_dir" && -z "${subdir_seen[$subdir]+x}" ]]; then
-            subdir_seen["$subdir"]=1
-            units_type+=("dir")
-            units_path+=("$subdir")
+    # Le tracce citate dai .gdi (es. track03.iso) non sono giochi a sé
+    local -A referenced=()
+    local num lba type sec path rest
+    for f in "${found[@]}"; do
+        if [[ "${f,,}" == *.gdi ]]; then
+            while IFS='|' read -r num lba type sec path rest; do
+                [[ -f "$path" ]] && referenced["$(readlink -f "$path")"]=1
+            done < <(gdi_tracks "$f")
         fi
-    done < <(find "$source_dir" -mindepth 2 -type f \( \
-        -iname "*.gdi" -o -iname "*.cdi" -o -iname "*.iso" \
-        -o -iname "*.ccd" -o -iname "*.mds" -o -iname "*.chd" \
-        \) -print0 2>/dev/null | sort -z)
+    done
+    for f in "${found[@]}"; do
+        [[ -n "${referenced["$(readlink -f "$f")"]:-}" ]] && continue
+        [[ "$(readlink -f "$f")" == "$sd_real"/* ]] && continue
+        units+=("$f")
+    done
 
-    # Poi: file immagine direttamente nella root (maxdepth 1)
-    while IFS= read -r -d $'\0' imgfile; do
-        units_type+=("file")
-        units_path+=("$imgfile")
-    done < <(find "$source_dir" -maxdepth 1 -type f \( \
-        -iname "*.gdi" -o -iname "*.cdi" -o -iname "*.iso" \
-        -o -iname "*.ccd" -o -iname "*.mds" -o -iname "*.chd" \
-        \) -print0 2>/dev/null | sort -z)
+    local total=${#units[@]}
+    (( total == 0 )) && die "Nessuna immagine Dreamcast trovata in '$source_dir'."
 
-    local total=${#units_path[@]}
-
-    if (( total == 0 )); then
-        echo -e "${YELLOW}Nessun file immagine trovato nella cartella.${NC}"
-        return 1
-    fi
-
-    echo -e "${GREEN}Trovati $total giochi da importare.${NC}"
-    echo -e "${YELLOW}La cartella 01 è riservata per GDMenu, i giochi partiranno da 02.${NC}"
+    ok "Trovati $total giochi da importare."
     echo ""
+    build_dup_index
 
-    local added=0 skipped=0
-    local next_number
-    next_number=$(get_next_number)
-
-    for (( i=0; i<total; i++ )); do
-        local unit_type="${units_type[$i]}"
-        local unit_path="${units_path[$i]}"
-
-        # Calcola il numero cartella destinazione (sempre fresco, nessun buco)
-        while [[ -d "$SD_PATH/$(printf '%02d' $next_number)" ]]; do
-            next_number=$(( next_number + 1 ))
-        done
-        local folder_name
-        folder_name=$(printf "%02d" "$next_number")
-        local dest_folder="$SD_PATH/$folder_name"
-
-        echo -e "${CYAN}[$((i+1))/$total] $(basename "$unit_path") → $folder_name${NC}"
-
-        mkdir -p "$dest_folder"
-
-        if [[ "$unit_type" == "dir" ]]; then
-            # ── Layout B: sottocartella già organizzata ──────────────────────
-            # Trova il file immagine principale dentro la sottocartella
-            local main_file="" main_ext=""
-            for ext in gdi cdi iso ccd mds chd; do
-                main_file=$(find "$unit_path" -maxdepth 2 -iname "*.$ext" -print -quit 2>/dev/null)
-                [[ -n "$main_file" ]] && main_ext="$ext" && break
-            done
-
-            if [[ -z "$main_file" ]]; then
-                echo -e "${YELLOW}  Nessun file immagine trovato in '$(basename "$unit_path")', salto.${NC}"
-                rm -rf "$dest_folder"
-                skipped=$(( skipped + 1 ))
-                continue
-            fi
-
-            # Copia tutto il contenuto della sottocartella
-            cp -r "$unit_path/." "$dest_folder/"
-
-            # Rinomina il file principale in disc.<ext>
-            local main_basename
-            main_basename=$(basename "$main_file")
-            if [[ "$main_basename" != "disc.$main_ext" ]]; then
-                mv "$dest_folder/$main_basename" "$dest_folder/disc.$main_ext" 2>/dev/null || true
-            fi
-
-            # Titolo = nome della sottocartella
-            local title_from_dir
-            title_from_dir=$(basename "$unit_path")
-            if [[ ! -f "$dest_folder/info.txt" ]]; then
-                {
-                    echo "Title: $title_from_dir"
-                    echo "Original: $main_basename"
-                    echo "Type: ${main_ext^^}"
-                    echo "Added: $(date)"
-                } > "$dest_folder/info.txt"
-            fi
-
-        else
-            # ── Layout A: file flat nella root ───────────────────────────────
-            local filename extension basename_no_ext
-            filename=$(basename "$unit_path")
-            extension="${filename##*.}"
-            basename_no_ext="${filename%.*}"
-            local base_path="${unit_path%.*}"
-
-            cp "$unit_path" "$dest_folder/disc.${extension,,}"
-            echo "  → disc.${extension,,}"
-
-            case "${extension,,}" in
-                ccd)
-                    for ext in img sub; do
-                        [[ -f "$base_path.$ext" ]] && cp "$base_path.$ext" "$dest_folder/" && echo "  → $(basename "$base_path.$ext")"
-                    done
-                    ;;
-                mds)
-                    [[ -f "$base_path.mdf" ]] && cp "$base_path.mdf" "$dest_folder/" && echo "  → $(basename "$base_path.mdf")"
-                    ;;
-                gdi)
-                    copy_gdi_tracks "$unit_path" "$dest_folder"
-                    cp "$unit_path" "$dest_folder/disc.gdi"
-                    ;;
-            esac
-
-            {
-                echo "Title: $basename_no_ext"
-                echo "Original: $filename"
-                echo "Type: ${extension^^}"
-                echo "Added: $(date)"
-            } > "$dest_folder/info.txt"
-        fi
-
-        echo -e "${GREEN}  ✓ Aggiunto in '$folder_name'${NC}"
-        added=$(( added + 1 ))
-        next_number=$(( next_number + 1 ))
+    local added=0 skipped=0 failed=0 i rc
+    local -a failed_list=()
+    for (( i = 0; i < total; i++ )); do
+        f="${units[$i]}"
+        msg "[$(( i + 1 ))/$total] ${f#"$source_dir"/}"
+        rc=0
+        add_one "$f" || rc=$?
+        case $rc in
+            0) added=$(( added + 1 )) ;;
+            2) skipped=$(( skipped + 1 )) ;;
+            *) sd_is_readonly && sd_fail
+               failed=$(( failed + 1 )); failed_list+=("${f#"$source_dir"/}") ;;
+        esac
     done
 
     echo ""
-    echo -e "${GREEN}Importati $added giochi con successo!${NC}"
-    (( skipped > 0 )) && echo -e "${YELLOW}Saltati: $skipped${NC}"
-
-    update_gdmenu_list
-    scan_sd
+    ok "Importati: $added"
+    (( skipped > 0 )) && warn "Già presenti (saltati): $skipped"
+    if (( failed > 0 )); then
+        warn "Non importati: $failed"
+        for f in "${failed_list[@]}"; do warn "  - $f"; done
+    fi
+    (( added > 0 )) && update_menu
+    sync_sd
+    scan_sd quiet
+    return 0
 }
 
-# ── Rimuovi un gioco ─────────────────────────────────────────────────────────
 remove_game() {
-    if [[ ! -f "$GAMES_LIST_FILE" || ! -s "$GAMES_LIST_FILE" ]]; then
-        echo -e "${YELLOW}Nessun gioco trovato. Esegui prima: $0 scan${NC}"
-        return 1
-    fi
+    require_sd_rw
+    local folder
+    folder=$(parse_num "${1:-}")
+    [[ "$folder" == "01" ]] && die "La cartella 01 contiene il menu e non può essere rimossa."
+    local dir="$SD_PATH/$folder"
+    [[ -d "$dir" ]] || die "Nessun gioco nella cartella $folder."
 
-    local number="$1"
-
-    if [[ -z "$number" ]]; then
-        echo -e "${RED}Errore: Numero di gioco non specificato!${NC}" >&2
-        return 1
-    fi
-
-    local game_found=false
-    while IFS='|' read -r num path title type size size_str file; do
-        if [[ "$num" == "$number" ]]; then
-            game_found=true
-
-            echo -e "${YELLOW}Rimozione: [$num] $title${NC}"
-
-            # Rimozione diretta senza conferma interattiva
-            # FIX: controllo che il path sia dentro SD_PATH prima di rm -rf
-            local real_sd real_path
-            real_sd=$(realpath "$SD_PATH")
-            real_path=$(realpath "$path" 2>/dev/null || echo "")
-
-            if [[ -n "$real_path" && "$real_path" == "$real_sd"/* && "$(basename "$real_path")" != "/" ]]; then
-                rm -rf "$path"
-                echo -e "${GREEN}Gioco rimosso con successo!${NC}"
-                update_gdmenu_list
-            else
-                echo -e "${RED}Errore: Percorso non sicuro, operazione annullata!${NC}" >&2
-            fi
-            scan_sd
-            break
-        fi
-    done < "$GAMES_LIST_FILE"
-
-    [[ "$game_found" == false ]] && echo -e "${RED}Errore: Nessun gioco trovato con numero $number!${NC}" >&2
+    local title
+    title=$(game_title "$dir")
+    warn "Rimozione: [$folder] $title"
+    rm -rf -- "$dir"
+    ok "Gioco rimosso."
+    update_menu
+    sync_sd
+    scan_sd quiet
+    msg "Suggerimento: usa '$0 reorder' per eliminare il buco nella numerazione."
 }
 
-# ── Rinomina un gioco ────────────────────────────────────────────────────────
 rename_game() {
-    if [[ ! -f "$GAMES_LIST_FILE" || ! -s "$GAMES_LIST_FILE" ]]; then
-        echo -e "${YELLOW}Nessun gioco trovato. Esegui prima: $0 scan${NC}"
-        return 1
-    fi
+    require_sd_rw
+    local folder
+    folder=$(parse_num "${1:-}")
+    local new_title="${2:-}"
+    [[ -n "$new_title" ]] || die "Uso: $0 rename <numero> \"Nuovo titolo\""
+    [[ "$folder" == "01" ]] && die "La cartella 01 contiene il menu."
+    local dir="$SD_PATH/$folder"
+    [[ -d "$dir" ]] || die "Nessun gioco nella cartella $folder."
 
-    local number="$1"
-    local new_title="$2"
-
-    if [[ -z "$number" || -z "$new_title" ]]; then
-        echo -e "${RED}Errore: Parametri insufficienti! Uso: $0 rename <numero> \"Nuovo Titolo\"${NC}" >&2
-        return 1
-    fi
-
-    local game_found=false
-    while IFS='|' read -r num path title type size size_str file; do
-        if [[ "$num" == "$number" ]]; then
-            game_found=true
-
-            if [[ -f "$path/info.txt" ]]; then
-                sed -i "s/^Title:.*$/Title: $new_title/" "$path/info.txt"
-            else
-                echo "Title: $new_title" > "$path/info.txt"
-            fi
-
-            echo -e "${GREEN}Gioco rinominato: '$title' → '$new_title'${NC}"
-            update_gdmenu_list
-            scan_sd
-            break
-        fi
-    done < "$GAMES_LIST_FILE"
-
-    [[ "$game_found" == false ]] && echo -e "${RED}Errore: Nessun gioco trovato con numero $number!${NC}" >&2
+    local old
+    old=$(game_title "$dir")
+    info_set "$dir" Title "$new_title"
+    info_set "$dir" TitleSource "manuale"
+    write_name_txt "$dir" "$new_title"
+    ok "Rinominato: '$old' → '$new_title'"
+    update_menu
+    sync_sd
 }
 
-# ── Riorganizza numericamente i giochi ──────────────────────────────────────
+# Rinumera le cartelle 02, 03, ... senza buchi. Usa solo rinomine (mv),
+# quindi è istantaneo anche con centinaia di GB sulla SD.
 reorder_games() {
-    require_sd
+    require_sd_rw
+    recover_pending
+    msg "Riordinamento delle cartelle..."
 
-    if [[ ! -f "$GAMES_LIST_FILE" || ! -s "$GAMES_LIST_FILE" ]]; then
-        echo -e "${YELLOW}Nessun gioco trovato. Esegui prima: $0 scan${NC}"
-        return 1
+    local -a dirs=()
+    mapfile -t dirs < <(list_game_dirs | awk '$0 != "01"')
+
+    local i=2 d target moved=0
+    for d in "${dirs[@]}"; do
+        target=$(format_folder_num "$i")
+        if [[ "$d" != "$target" ]]; then
+            mv -- "$SD_PATH/$d" "$SD_PATH/.sdream_reorder_$target"
+            echo "  $d → $target"
+            moved=$(( moved + 1 ))
+        fi
+        i=$(( i + 1 ))
+    done
+    recover_pending 2>/dev/null   # seconda fase: .sdream_reorder_NN → NN
+
+    if (( moved == 0 )); then
+        ok "Numerazione già continua, nessuna modifica."
+        return 0
     fi
-
-    echo -e "${CYAN}Riordinamento delle cartelle in corso...${NC}"
-
-    local tmp_dir="$TEMP_DIR/reorder_tmp"
-    mkdir -p "$tmp_dir"
-
-    local counter=2
-    while IFS='|' read -r num path title type size size_str file; do
-        [[ "$num" == "01" ]] && continue
-
-        local new_num
-        new_num=$(printf "%02d" $counter)
-        local new_path="$tmp_dir/$new_num"
-
-        echo -e "  $num → $new_num: $title"
-        mkdir -p "$new_path"
-
-        # FIX: usa cp + rm invece di mv per evitare cross-device issues
-        cp -a "$path/." "$new_path/"
-
-        counter=$(( counter + 1 ))
-    done < <(sort -t'|' -k1,1n "$GAMES_LIST_FILE")
-
-    # FIX: rimuovi solo le cartelle dei giochi, non la 01
-    while IFS='|' read -r num path _rest; do
-        [[ "$num" == "01" ]] && continue
-        [[ -d "$path" ]] && rm -rf "$path"
-    done < "$GAMES_LIST_FILE"
-
-    # Sposta le cartelle riordinate
-    while IFS= read -r -d $'\0' dir; do
-        local new_num
-        new_num=$(basename "$dir")
-        cp -a "$dir/." "$SD_PATH/$new_num/"
-        rm -rf "$dir"
-    done < <(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
-
-    rm -rf "$tmp_dir"
-
-    echo -e "${GREEN}Riordinamento completato!${NC}"
-    update_gdmenu_list
-    scan_sd
+    ok "Riordinamento completato ($moved cartelle)."
+    update_menu
+    sync_sd
+    scan_sd quiet
 }
 
-# ── Converti cartelle in formato numerico ────────────────────────────────────
+# Converte cartelle con nomi non numerici (es. "Sonic Adventure") in cartelle
+# numerate in coda a quelle esistenti, preservando i titoli.
 convert_to_numbered() {
-    require_sd
+    require_sd_rw
+    recover_pending
+    msg "Conversione delle cartelle non numeriche..."
 
-    echo -e "${CYAN}Conversione delle cartelle in formato numerico...${NC}"
-    echo -e "${YELLOW}La cartella 01 è riservata per GDMenu.${NC}"
+    local -a dirs=()
+    mapfile -d '' dirs < <(find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -print0 | sort -zV)
 
-    local tmp_dir="$TEMP_DIR/numbered_tmp"
-    mkdir -p "$tmp_dir"
-
-    local folders=()
-    while IFS= read -r -d $'\0' folder; do
-        local fname
-        fname=$(basename "$folder")
-        # Ignora cartelle di sistema (Trash, spotlight, ecc.)
-        [[ "$fname" == .* ]] && continue
-        [[ "$fname" == "System Volume Information" ]] && continue
-        [[ "$fname" == "RECYCLER" || "$fname" == '$RECYCLE.BIN' ]] && continue
-        folders+=("$folder")
-    done < <(find "$SD_PATH" -maxdepth 1 -mindepth 1 -type d -print0 | sort -z)
-
-    if (( ${#folders[@]} == 0 )); then
-        echo -e "${YELLOW}Nessuna cartella trovata nella SD Card.${NC}"
-        return 1
-    fi
-
-    local counter=2
-    for folder in "${folders[@]}"; do
-        local folder_name
-        folder_name=$(basename "$folder")
-
-        # Salta 01 e cartelle già in formato numerico a 2 cifre sequenziali
-        [[ "$folder_name" == "01" ]] && continue
-
-        local new_folder
-        new_folder=$(printf "%02d" $counter)
-        echo -e "  $folder_name → $new_folder"
-
-        mkdir -p "$tmp_dir/$new_folder"
-        cp -a "$folder/." "$tmp_dir/$new_folder/"
-
-        # Preserva o crea info.txt con il titolo originale
-        if [[ -f "$tmp_dir/$new_folder/info.txt" ]]; then
-            sed -i "s/^Title:.*$/Title: $folder_name/" "$tmp_dir/$new_folder/info.txt"
-        else
-            echo "Title: $folder_name" > "$tmp_dir/$new_folder/info.txt"
+    local dir name num folder converted=0
+    for dir in "${dirs[@]}"; do
+        name=$(basename "$dir")
+        [[ "$name" =~ ^[0-9]+$ ]] && continue
+        [[ "$name" == .* || "$name" == "System Volume Information" || "$name" == 'RECYCLER' || "$name" == '$RECYCLE.BIN' ]] && continue
+        if ! find_image_in_dir "$dir" > /dev/null; then
+            warn "  '$name': nessuna immagine trovata, ignorata."
+            continue
         fi
-
-        counter=$(( counter + 1 ))
+        num=$(get_next_number)
+        folder=$(format_folder_num "$num")
+        mv -- "$dir" "$SD_PATH/$folder"
+        dir="$SD_PATH/$folder"
+        if is_generic_title "$(info_get "$dir" Title)"; then
+            info_set "$dir" Title "$(clean_title "$name.x")"
+        fi
+        [[ -f "$dir/name.txt" ]] || write_name_txt "$dir" "$(info_get "$dir" Title)"
+        echo "  $name → $folder"
+        converted=$(( converted + 1 ))
     done
 
-    # Rimuovi cartelle originali (esclusa 01)
-    for folder in "${folders[@]}"; do
-        [[ "$(basename "$folder")" == "01" ]] && continue
-        rm -rf "$folder"
-    done
-
-    # Copia le nuove cartelle
-    find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | sort | while read -r dir; do
-        cp -a "$dir/." "$SD_PATH/$(basename "$dir")/"
-    done
-
-    rm -rf "$tmp_dir"
-
-    echo -e "${GREEN}Conversione completata!${NC}"
-    update_gdmenu_list
-    scan_sd
+    if (( converted == 0 )); then
+        ok "Nessuna cartella da convertire."
+        return 0
+    fi
+    ok "Convertite $converted cartelle."
+    warn "Nota: i file immagine non sono stati rinominati; se un gioco non parte, rimuovilo e aggiungilo di nuovo con 'add'."
+    update_menu
+    sync_sd
+    scan_sd quiet
 }
 
-# ── Installazione di GDMenu ──────────────────────────────────────────────────
-install_openmenu() {
-    require_sd
-
-    local openmenu_archive="gdmenu.tar.gz"
-
-    if [[ ! -f "$openmenu_archive" ]]; then
-        echo -e "${RED}Errore: File '$openmenu_archive' non trovato nella directory corrente!${NC}" >&2
-        return 1
-    fi
-
-    echo -e "${CYAN}Installazione di GDMenu nella cartella 01...${NC}"
-
-    local temp_extract="$TEMP_DIR/openmenu_extract"
-    mkdir -p "$temp_extract"
-
-    if ! tar -xzf "$openmenu_archive" -C "$temp_extract"; then
-        echo -e "${RED}Errore durante l'estrazione dell'archivio!${NC}" >&2
-        return 1
-    fi
-
-    if [[ -d "$temp_extract/01" ]]; then
-        mkdir -p "$SD_PATH/01"
-        rm -rf "${SD_PATH:?}/01/"*   # FIX: aggiunto :? per sicurezza con rm -rf
-        cp -r "$temp_extract/01/"* "$SD_PATH/01/"
-        echo -e "${GREEN}GDMenu installato nella cartella 01!${NC}"
-    else
-        echo -e "${RED}Errore: Struttura imprevista nell'archivio. La cartella 01 non è stata trovata.${NC}" >&2
-        ls -la "$temp_extract"
-        return 1
-    fi
-}
-
-# ── Crea GDEMU.ini ───────────────────────────────────────────────────────────
-create_gdemu_ini() {
-    require_sd
-
-    echo -e "${CYAN}Creazione del file GDEMU.ini...${NC}"
-
-    cat > "$SD_PATH/GDEMU.ini" << 'EOF'
-[GDEMU]
-FastBootS=1
-FastBootK=0
-SlowCardO=0
-LoaderIn=1
-LoaderCA=1
-HideGDGA=1
-AlphaSrt=0
-NameSrt=1
-RegionPS=0
-AutoBoot=0
-MemCardC=0
-ScreenDi=0
-VisMenuL=0
-EOF
-
-    echo -e "${GREEN}File GDEMU.ini creato!${NC}"
-}
-
-# ── Ricava il titolo leggibile di una cartella gioco ────────────────────────
-# Priorità: 1) info.txt  2) nome file disc.EXT originale (non "disc")
-#            3) nome cartella genitore nella sorgente (se disponibile)
-#            4) fallback "Game NN"
-get_game_title() {
-    local folder="$1"
-    local folder_num
-    folder_num=$(basename "$folder")
-    local title=""
-
-    # 1. Leggi info.txt
-    if [[ -f "$folder/info.txt" ]]; then
-        title=$(grep -i "^Title:" "$folder/info.txt" | sed 's/^Title:[[:space:]]*//i' | head -1 | tr -d '\r')
-        # Ignora il titolo se è solo il nome del file disc (es. "disc" o "disc.gdi")
-        [[ "$title" =~ ^[Dd]isc(\.[a-zA-Z]+)?$ ]] && title=""
-    fi
-
-    # 2. Cerca il campo "Original:" in info.txt (nome file prima della copia)
-    if [[ -z "$title" && -f "$folder/info.txt" ]]; then
-        local orig
-        orig=$(grep -i "^Original:" "$folder/info.txt" | sed 's/^Original:[[:space:]]*//i' | head -1 | tr -d '\r')
-        if [[ -n "$orig" ]]; then
-            # Rimuovi estensione
-            title="${orig%.*}"
-            # Rimuovi tag come [RDC], [DCCM], [DCRES], [replayers.org] ecc.
-            title=$(echo "$title" | sed 's/\[[^]]*\]//g' | sed 's/(USA)//i' | sed 's/(EUR)//i' | sed 's/(JAP)//i' | sed 's/(Europe)//i' | sed 's/(Japan)//i' | xargs)
-        fi
-    fi
-
-    # 3. Fallback al numero cartella
-    [[ -z "$title" ]] && title="Game $folder_num"
-
-    # Sanifica: solo ASCII, max 32 caratteri, maiuscolo
-    title=$(echo "$title" | iconv -f utf-8 -t ascii//TRANSLIT 2>/dev/null | tr -cd 'A-Za-z0-9 .()\-_' | sed 's/  */ /g' | xargs)
-    title=$(echo "$title" | tr '[:lower:]' '[:upper:]')
-    title="${title:0:32}"
-
-    echo "$title"
-}
-
-# ── Genera list.ini per GDMenu ───────────────────────────────────────────────
-#
-# NOTA CRITICA sul formato ISO:
-#   GDMenu legge list.ini dall'ISO con filesystem ISO9660 + Joliet (-J).
-#   Senza -J i nomi vengono convertiti in 8.3 maiuscolo e list.ini diventa
-#   "LIST.INI" che alcune versioni di GDMenu non trovano.
-#   Con -J i nomi lunghi vengono preservati correttamente.
-#   NON usare -r (Rock Ridge) perché aggiunge estensioni POSIX non necessarie.
-# ─────────────────────────────────────────────────────────────────────────────
-update_gdmenu_list() {
-    require_sd
-
-    if [[ ! -f "$SD_PATH/01/track01.iso" ]]; then
-        echo -e "${YELLOW}Attenzione: File track01.iso non trovato in 01/, salto aggiornamento menu.${NC}"
-        echo -e "${YELLOW}Esegui prima 'init' per installare GDMenu.${NC}"
-        return 1
-    fi
-
-    echo -e "${CYAN}Aggiornamento del menu GDMenu...${NC}"
-
-    local temp_iso="$TEMP_DIR/track01_temp.iso"
-    local temp_mount="$TEMP_DIR/gdmenu_temp"
-    local temp_files="$TEMP_DIR/gdmenu_files"
-
-    cp "$SD_PATH/01/track01.iso" "$temp_iso"
-    mkdir -p "$temp_mount" "$temp_files"
-
-    if ! sudo mount -o loop "$temp_iso" "$temp_mount" 2>/dev/null; then
-        echo -e "${RED}Errore: Impossibile montare l'ISO. Servono privilegi sudo.${NC}" >&2
-        echo -e "${YELLOW}Riprova con: sudo $0 menu${NC}"
-        rm -f "$temp_iso"
-        return 1
-    fi
-
-    # Copia tutti i file esistenti dell'ISO con permessi scrivibili
-    # (i file nell'ISO montato sono read-only; senza chmod list.ini non è sovrascrivibile)
-    cp -r "$temp_mount"/. "$temp_files/"
-    sudo umount "$temp_mount"
-    rmdir "$temp_mount" 2>/dev/null || true
-    # Rendi tutto scrivibile nella directory temporanea
-    chmod -R u+w "$temp_files/" 2>/dev/null || true
-
-    # ── Genera list.ini ──────────────────────────────────────────────────────
-    # Il file DEVE avere line endings Unix (LF), non CRLF
-    {
-        printf '[GDMENU]\n'
-        printf '01.name=GDMENU\n'
-        printf '01.disc=1/1\n'
-        printf '01.vga=1\n'
-        printf '01.region=JUE\n'
-        printf '01.version=V0.6.0\n'
-        printf '01.date=20160812\n'
-        printf '\n'
-    } > "$temp_files/list.ini"
-
-    local entry_count=0
-
-    while IFS= read -r -d $'\0' folder; do
-        local folder_num
-        folder_num=$(basename "$folder")
-        [[ "$folder_num" == "01" ]] && continue
-
-        # Assicurati che la cartella abbia un info.txt aggiornato
-        # (le cartelle GDI aggiunte manualmente o copiate potrebbero non averlo)
-        if [[ ! -f "$folder/info.txt" ]]; then
-            local disc_file
-            disc_file=$(find "$folder" -maxdepth 1 -name "disc.*" -print -quit 2>/dev/null)
-            if [[ -n "$disc_file" ]]; then
-                local disc_ext="${disc_file##*.}"
-                {
-                    echo "Title: $(basename "$disc_file")"
-                    echo "Original: $(basename "$disc_file")"
-                    echo "Type: ${disc_ext^^}"
-                    echo "Added: $(date)"
-                } > "$folder/info.txt"
-            fi
-        fi
-
-        local game_title
-        game_title=$(get_game_title "$folder")
-
-        # Regione (controllata sul titolo originale non-maiuscolo per sicurezza)
-        local raw_title=""
-        [[ -f "$folder/info.txt" ]] && raw_title=$(grep -i "^Original:" "$folder/info.txt" | head -1)
-        local game_region="JUE"
-        [[ "$raw_title" =~ [Uu][Ss][Aa] ]]                        && game_region="U"
-        [[ "$raw_title" =~ [Ee][Uu][Rr] || "$raw_title" =~ [Ee]urope ]] && game_region="E"
-        [[ "$raw_title" =~ [Jj][Aa][Pp] || "$raw_title" =~ [Jj]apan ]]  && game_region="J"
-
-        {
-            printf '%s.name=%s\n'    "$folder_num" "$game_title"
-            printf '%s.disc=1/1\n'  "$folder_num"
-            printf '%s.vga=1\n'     "$folder_num"
-            printf '%s.region=%s\n' "$folder_num" "$game_region"
-            printf '%s.version=V1.000\n' "$folder_num"
-            printf '%s.date=%s\n'   "$folder_num" "$(date +%Y%m%d)"
-            printf '\n'
-        } >> "$temp_files/list.ini"
-
-        echo "  → $folder_num: $game_title  [$game_region]"
-        entry_count=$(( entry_count + 1 ))
-
-    done < <(find "$SD_PATH" -maxdepth 1 -mindepth 1 -type d -name "[0-9][0-9]*" -print0 | sort -z)
-
-    printf 'Generated by SDREAM v%s\n' "$VERSION" > "$temp_files/gdemuinfo.txt"
-
-    # ── Ricrea track01.iso ───────────────────────────────────────────────────
-    local iso_tool=""
-    command -v genisoimage &>/dev/null && iso_tool="genisoimage"
-    command -v mkisofs    &>/dev/null && iso_tool="${iso_tool:-mkisofs}"
-
-    if [[ -z "$iso_tool" ]]; then
-        echo -e "${RED}Errore: genisoimage o mkisofs non trovati!${NC}" >&2
-        echo -e "${YELLOW}Installa con: sudo apt-get install genisoimage${NC}"
-        rm -rf "$temp_files" "$temp_iso"
-        return 1
-    fi
-
-    # Flag:
-    #  -J          = Joliet (nomi lunghi, preserva "list.ini" minuscolo)
-    #  -iso-level 2 = nomi fino a 31 caratteri in ISO9660 base
-    #  -input-charset utf-8 = evita corruzione nomi con caratteri speciali
-    #  NON usare -r (Rock Ridge) — non necessario per Dreamcast
-    if ! "$iso_tool" -quiet \
-            -J \
-            -iso-level 2 \
-            -input-charset utf-8 \
-            -o "$SD_PATH/01/track01.iso" \
-            "$temp_files/" 2>/tmp/iso_err_$$; then
-        echo -e "${RED}Errore nella creazione dell'ISO:${NC}" >&2
-        cat /tmp/iso_err_$$ >&2
-        rm -f /tmp/iso_err_$$
-        rm -rf "$temp_files" "$temp_iso"
-        return 1
-    fi
-    rm -f /tmp/iso_err_$$
-
-    rm -rf "$temp_files" "$temp_iso"
-
-    echo -e "${GREEN}Menu GDMenu aggiornato: $entry_count giochi.${NC}"
-}
-
-# ── Monta ISO GDMenu (utility interna) ───────────────────────────────────────
-mount_gdmenu_iso() {
-    local mount_point="$TEMP_DIR/gdmenu_mount"
-    local iso_file="$SD_PATH/01/track01.iso"
-
-    [[ ! -f "$iso_file" ]] && echo -e "${RED}Errore: track01.iso non trovato!${NC}" >&2 && return 1
-
-    mkdir -p "$mount_point"
-    if ! sudo mount -o loop "$iso_file" "$mount_point" 2>/dev/null; then
-        echo -e "${RED}Errore: Impossibile montare track01.iso (sudo richiesto).${NC}" >&2
-        return 1
-    fi
-    echo "$mount_point"
-}
-
-umount_gdmenu_iso() {
-    local mount_point="$1"
-    if [[ -n "$mount_point" ]] && mountpoint -q "$mount_point" 2>/dev/null; then
-        sudo umount "$mount_point"
-        rmdir "$mount_point" 2>/dev/null || true
-    fi
-}
-
-# ── Genera menu.lst (compatibilità) ─────────────────────────────────────────
-generate_menu_lst() {
-    require_sd
-
-    echo -e "${CYAN}Generazione del file menu.lst...${NC}"
-    > "$SD_PATH/menu.lst"
-
-    [[ -d "$SD_PATH/01" ]] && printf '01 GDMenu\r\n' > "$SD_PATH/menu.lst"
-
-    while IFS= read -r -d $'\0' folder; do
-        local folder_num
-        folder_num=$(basename "$folder")
-        [[ "$folder_num" == "01" ]] && continue
-
-        local title=""
-        [[ -f "$folder/info.txt" ]] && title=$(grep -i "^Title:" "$folder/info.txt" | sed 's/^Title:[[:space:]]*//i' | head -1)
-
-        if [[ -z "$title" ]]; then
-            local gf
-            gf=$(find "$folder" -maxdepth 1 -name "disc.*" -print -quit 2>/dev/null)
-            [[ -n "$gf" ]] && title=$(basename "$gf" | sed 's/^disc\.//' | sed 's/\.[^.]*$//') || title="Game $folder_num"
-        fi
-
-        title=$(echo "$title" | iconv -f utf-8 -t ascii//TRANSLIT 2>/dev/null | tr -cd 'A-Za-z0-9 .()\-')
-        title="${title:0:32}"
-
-        printf '%s %s\r\n' "$folder_num" "$title" >> "$SD_PATH/menu.lst"
-        echo "  → $folder_num $title"
-
-    done < <(find "$SD_PATH" -maxdepth 1 -mindepth 1 -type d -name "[0-9][0-9]*" -print0 | sort -z)
-
-    echo -e "${GREEN}File menu.lst generato!${NC}"
-}
-
-# ── Inizializza SD Card ──────────────────────────────────────────────────────
-init_sd() {
-    require_sd
-
-    echo -e "${CYAN}Inizializzazione della SD Card per GDEMU...${NC}"
-    install_openmenu
-    create_gdemu_ini
-    update_gdmenu_list
-    echo -e "${GREEN}Inizializzazione completata!${NC}"
-    scan_sd
-}
-
-
-# ── Ripara info.txt mancanti o con titoli "disc" ────────────────────────────
 fix_titles() {
-    require_sd
-
-    echo -e "${CYAN}Verifica e riparazione dei titoli nella SD Card...${NC}"
-    local fixed=0 ok=0
-
-    while IFS= read -r -d $'\0' folder; do
-        local folder_num
-        folder_num=$(basename "$folder")
-        [[ "$folder_num" == "01" ]] && continue
-
-        local needs_fix=false reason=""
-
-        if [[ ! -f "$folder/info.txt" ]]; then
-            needs_fix=true; reason="info.txt mancante"
-        else
-            local current_title
-            current_title=$(grep -i "^Title:" "$folder/info.txt" | sed 's/^Title:[[:space:]]*//i' | head -1 | tr -d '\r')
-            if [[ -z "$current_title" || "$current_title" =~ ^[Dd]isc(\.[a-zA-Z]+)?$ ]]; then
-                needs_fix=true; reason="titolo non valido: '$current_title'"
-            fi
+    require_sd_rw
+    msg "Verifica e riparazione dei titoli..."
+    local d dir t fixed=0 okc=0
+    while IFS= read -r d; do
+        [[ "$d" == "01" ]] && continue
+        dir="$SD_PATH/$d"
+        find_image_in_dir "$dir" > /dev/null || continue
+        local old
+        old=$(info_get "$dir" Title)
+        if is_replaceable_title "$dir" "$old" && [[ "$(info_get "$dir" IPBin)" != "not found" ]]; then
+            apply_ipbin "$dir" || true
         fi
-
-        if [[ "$needs_fix" == true ]]; then
-            local disc_file="" ext=""
-            disc_file=$(find "$folder" -maxdepth 1 -name "disc.*" -print -quit 2>/dev/null)
-            ext="${disc_file##*.}"
-
-            local orig_title=""
-            [[ -f "$folder/info.txt" ]] && orig_title=$(grep -i "^Original:" "$folder/info.txt" | sed 's/^Original:[[:space:]]*//i' | head -1 | tr -d '\r' | sed 's/\.[^.]*$//' | sed 's/\[[^]]*\]//g' | xargs)
-
-            local new_title="${orig_title:-Game $folder_num}"
-
-            if [[ -f "$folder/info.txt" ]]; then
-                if grep -qi "^Title:" "$folder/info.txt"; then
-                    sed -i "s/^[Tt]itle:.*$/Title: $new_title/" "$folder/info.txt"
-                else
-                    sed -i "1s/^/Title: $new_title\n/" "$folder/info.txt"
-                fi
-            else
-                {
-                    echo "Title: $new_title"
-                    echo "Original: $(basename "${disc_file:-disc}")"
-                    echo "Type: ${ext^^}"
-                    echo "Added: $(date)"
-                } > "$folder/info.txt"
-            fi
-
-            echo -e "  ${YELLOW}$folder_num${NC}: $reason → ${GREEN}$new_title${NC}"
-            fixed=$(( fixed + 1 ))
-        else
-            local t
-            t=$(grep -i "^Title:" "$folder/info.txt" | sed 's/^Title:[[:space:]]*//i' | head -1 | tr -d '\r')
-            echo -e "  ${GREEN}$folder_num${NC}: OK → $t"
-            ok=$(( ok + 1 ))
+        t=$(info_get "$dir" Title)
+        if is_generic_title "$t"; then
+            t=$(game_title "$dir")
+            info_set "$dir" Title "$t"
         fi
-
-    done < <(find "$SD_PATH" -maxdepth 1 -mindepth 1 -type d -name "[0-9][0-9]*" -print0 | sort -z)
-
+        if [[ "$t" == "$old" ]]; then
+            [[ -f "$dir/name.txt" ]] || write_name_txt "$dir" "$t"
+            okc=$(( okc + 1 ))
+            continue
+        fi
+        write_name_txt "$dir" "$t"
+        echo -e "  ${YELLOW}$d${NC}: ${old:-—} → ${GREEN}$t${NC}"
+        fixed=$(( fixed + 1 ))
+    done < <(list_game_dirs)
     echo ""
-    echo -e "${GREEN}OK: $ok  Corretti: $fixed${NC}"
-    (( fixed > 0 )) && update_gdmenu_list
+    ok "OK: $okc   Corretti: $fixed"
+    (( fixed > 0 )) && update_menu
+    return 0
 }
 
-# ── Guida ────────────────────────────────────────────────────────────────────
+# ── Menu ─────────────────────────────────────────────────────────────────────
+update_menu() {
+    if [[ "$MENU_ENGINE" == "openmenu" ]]; then
+        openmenu_warning
+        return 0
+    fi
+    update_gdmenu_list
+}
+
+# Rigenera LIST.INI dentro 01/track01.iso, come fa GD MENU Card Manager.
+# Non serve più sudo: il contenuto dell'ISO viene estratto con isoinfo.
+update_gdmenu_list() {
+    require_sd_rw
+    local iso="$SD_PATH/01/track01.iso"
+    [[ -f "$iso" ]] || die "01/track01.iso non trovato: esegui prima '$0 init'."
+    require_tool isoinfo genisoimage
+    local mkiso=""
+    command -v genisoimage &>/dev/null && mkiso="genisoimage"
+    [[ -z "$mkiso" ]] && command -v mkisofs &>/dev/null && mkiso="mkisofs"
+    [[ -n "$mkiso" ]] || die "genisoimage non trovato. Installa con: sudo apt install genisoimage"
+
+    recover_pending
+    msg "Aggiornamento del menu GDMenu..."
+
+    local work="$TEMP_DIR/gdmenu_iso"
+    rm -rf "$work"; mkdir -p "$work"
+
+    # Estrae i file esistenti dell'ISO (tranne LIST.INI, che viene rigenerato)
+    local p name
+    while IFS= read -r p; do
+        [[ "$p" == *';'* ]] || continue          # le directory non hanno ";1"
+        name="${p#/}"; name="${name%;*}"
+        [[ "$name" == */* || "${name^^}" == "LIST.INI" ]] && continue
+        isoinfo -i "$iso" -x "$p" > "$work/${name^^}"
+    done < <(isoinfo -i "$iso" -f 2>/dev/null)
+    [[ -f "$work/GDEMUNFO.TXT" ]] || printf 'Generated using SDREAM v%s' "$VERSION" > "$work/GDEMUNFO.TXT"
+
+    local ini="$work/LIST.INI" count=0
+    {
+        printf '[GDMENU]\r\n'
+        printf '01.name=GDMENU\r\n01.disc=1/1\r\n01.vga=1\r\n01.region=JUE\r\n'
+        printf '01.version=V0.6.0\r\n01.date=20160812\r\n\r\n'
+    } > "$ini"
+
+    local d dir title region vga version date disc
+    while IFS= read -r d; do
+        [[ "$d" == "01" ]] && continue
+        dir="$SD_PATH/$d"
+        find_image_in_dir "$dir" > /dev/null || { warn "  $d: nessuna immagine, esclusa dal menu."; continue; }
+        [[ -f "$dir/info.txt" ]] || info_set "$dir" Original "$(basename "$(find_image_in_dir "$dir")")"
+        ensure_metadata "$dir"
+
+        local full
+        full=$(game_title "$dir")
+        if [[ "$(head -n 1 "$dir/name.txt" 2>/dev/null | tr -d '\r\n' || true)" != "$full" ]]; then
+            write_name_txt "$dir" "$full"
+        fi
+        title=$(menu_title "$full")
+        [[ -z "$title" ]] && title="GAME $d"
+        region=$(info_get "$dir" Region);   [[ "$region" =~ ^[JUE]+$ ]] || region="JUE"
+        vga=$(info_get "$dir" VGA);         [[ "$vga" == "0" || "$vga" == "1" ]] || vga=1
+        version=$(info_get "$dir" Version); [[ -n "$version" ]] || version="V1.000"
+        date=$(info_get "$dir" Date);       [[ "$date" =~ ^[0-9]{8}$ ]] || date="20000101"
+        disc=$(info_get "$dir" Disc);       [[ "$disc" =~ ^[0-9]+/[0-9]+$ ]] || disc="1/1"
+
+        printf '%s.name=%s\r\n%s.disc=%s\r\n%s.vga=%s\r\n%s.region=%s\r\n%s.version=%s\r\n%s.date=%s\r\n\r\n' \
+            "$d" "$title" "$d" "$disc" "$d" "$vga" "$d" "$region" "$d" "$version" "$d" "$date" >> "$ini"
+        echo "  → $d: $title  [$region]"
+        count=$(( count + 1 ))
+    done < <(list_game_dirs)
+
+    local new_iso="$TEMP_DIR/track01.iso"
+    if ! "$mkiso" -quiet -V GDMENU -input-charset default -o "$new_iso" "$work" 2> "$TEMP_DIR/iso_err"; then
+        cat "$TEMP_DIR/iso_err" >&2
+        die "Creazione della nuova track01.iso fallita: il menu sulla SD NON è stato modificato."
+    fi
+    local sectors=$(( $(file_size "$new_iso") / 2048 ))
+    (( sectors > 300 )) && warn "Attenzione: track01.iso molto grande ($sectors settori), potrebbe non funzionare."
+
+    # Sostituzione sicura: copia accanto e poi rinomina
+    cp -- "$new_iso" "$iso.new" 2>/dev/null || { rm -f "$iso.new" 2>/dev/null; sd_fail "$iso"; }
+    mv -f -- "$iso.new" "$iso" 2>/dev/null || sd_fail "$iso"
+    ok "Menu GDMenu aggiornato: $count giochi."
+}
+
+# ── Installazione menu ───────────────────────────────────────────────────────
+install_gdmenu() {
+    local archive
+    archive=$(find_asset gdmenu.tar.gz) || die "gdmenu.tar.gz non trovato.
+  Mettilo in una di queste cartelle: $SCRIPT_DIR, $PWD oppure $CONFIG_DIR
+  Scaricalo con: wget https://www.rymstudio.it/sdream/gdmenu.tar.gz"
+
+    msg "Installazione di GDMenu da $archive..."
+    local x="$TEMP_DIR/gdmenu_extract"
+    mkdir -p "$x"
+    tar -xzf "$archive" -C "$x" --no-same-owner || die "Estrazione di $archive fallita."
+    [[ -f "$x/01/disc.gdi" && -f "$x/01/track01.iso" ]] || die "Archivio non valido: manca 01/disc.gdi o 01/track01.iso."
+
+    mkdir -p "$SD_PATH/01"
+    find "$SD_PATH/01" -mindepth 1 -delete
+    cp -r -- "$x/01/." "$SD_PATH/01/"
+    chmod -R u+w "$SD_PATH/01" 2>/dev/null || true
+    ok "GDMenu installato nella cartella 01."
+}
+
+install_openmenu() {
+    local archive=""
+    archive=$(find_asset openmenu.zip || find_asset openmenu.tar.gz) || die "openmenu.zip / openmenu.tar.gz non trovato."
+    msg "Installazione di OpenMenu da $archive..."
+    local x="$TEMP_DIR/openmenu_extract" src
+    mkdir -p "$x"
+    if [[ "$archive" == *.zip ]]; then
+        require_tool unzip
+        unzip -q "$archive" -d "$x" || die "Estrazione fallita."
+    else
+        tar -xzf "$archive" -C "$x" --no-same-owner || die "Estrazione fallita."
+    fi
+    src=$(find "$x" -maxdepth 2 -type d -name 01 -print -quit)
+    [[ -n "$src" ]] || src="$x"
+    mkdir -p "$SD_PATH/01"
+    find "$SD_PATH/01" -mindepth 1 -delete
+    cp -r -- "$src/." "$SD_PATH/01/"
+    ok "OpenMenu copiato nella cartella 01."
+    openmenu_warning
+}
+
+# Se in 01 c'è un gioco (e non il menu), lo sposta per far posto al menu
+free_slot_01() {
+    local dir="$SD_PATH/01"
+    [[ -d "$dir" ]] || return 0
+    local name
+    name=$(head -n 1 "$dir/name.txt" 2>/dev/null | tr -d '\r\n' || true)
+    if [[ "${name^^}" == "GDMENU" || "${name^^}" == "OPENMENU" ]]; then return 0; fi
+    if [[ -f "$dir/track01.iso" ]] && isoinfo -i "$dir/track01.iso" -f 2>/dev/null | grep -qi 'LIST.INI'; then
+        return 0
+    fi
+    find_image_in_dir "$dir" > /dev/null || return 0
+    local target
+    target=$(format_folder_num "$(get_next_number)")
+    warn "La cartella 01 contiene un gioco: lo sposto in $target."
+    mv -- "$dir" "$SD_PATH/$target"
+}
+
+create_gdemu_ini() {
+    local ini="$SD_PATH/GDEMU.ini"
+    # Le versioni precedenti di SDream scrivevano chiavi non riconosciute da GDEMU
+    if [[ -f "$ini" ]] && ! grep -q 'FastBootS' "$ini"; then
+        msg "GDEMU.ini già presente, lo lascio invariato."
+        return 0
+    fi
+    # reset_goto = 1 → premendo reset si torna al menu (slot 01)
+    printf 'open_time = 150\r\ndetect_time = 50\r\nreset_goto = 1\r\n' > "$ini"
+    ok "GDEMU.ini creato."
+}
+
+init_sd() {
+    require_sd_rw
+    msg "Inizializzazione della SD Card ($MENU_ENGINE)..."
+    recover_pending
+    free_slot_01
+    if [[ "$MENU_ENGINE" == "openmenu" ]]; then install_openmenu; else install_gdmenu; fi
+    create_gdemu_ini
+    update_menu
+    sync_sd
+    ok "Inizializzazione completata!"
+    scan_sd quiet
+}
+
+migrate_menu() {
+    set_menu_engine "${1:-}"
+    warn "Esegui ora '$0 init' per installare il nuovo menu nella cartella 01."
+}
+
+read_ipbin_cmd() {
+    require_sd_rw
+    local folder dir
+    folder=$(parse_num "${1:-}")
+    dir="$SD_PATH/$folder"
+    [[ -d "$dir" ]] || die "Cartella non trovata: $dir"
+    msg "Lettura IP.BIN da $folder..."
+    local data
+    data=$(read_ipbin "$dir")
+    [[ -n "$data" ]] || die "IP.BIN non trovato o non leggibile in questa cartella."
+    local k v
+    while IFS='=' read -r k v; do
+        printf "  ${CYAN}%-10s${NC} %s\n" "$k:" "$v"
+    done <<< "$data"
+    apply_ipbin "$dir" force || true
+    write_name_txt "$dir" "$(info_get "$dir" Title)"
+    ok "info.txt aggiornato con i dati IP.BIN."
+    update_menu
+    sync_sd
+}
+
+set_vga() {
+    require_sd_rw
+    local folder dir v="${2:-}"
+    folder=$(parse_num "${1:-}")
+    dir="$SD_PATH/$folder"
+    [[ -d "$dir" ]] || die "Cartella non trovata: $dir"
+    [[ "$v" == "0" || "$v" == "1" ]] || die "Il valore VGA deve essere 0 (TV/CRT) o 1 (VGA)."
+    ensure_metadata "$dir"
+    info_set "$dir" VGA "$v"
+    ok "Cartella $folder impostata su: $([[ "$v" == "1" ]] && echo "VGA (480p)" || echo "TV/CRT (480i)")"
+    update_menu
+    sync_sd
+}
+
+# Smonta la SD in modo sicuro (evita la corruzione del filesystem FAT)
+eject_sd() {
+    require_sd
+    local dev disk
+    dev=$(sd_device)
+    [[ -n "$dev" ]] || die "Impossibile determinare il dispositivo della SD."
+    sync_sd
+    require_tool udisksctl udisks2
+    udisksctl unmount -b "$dev" > /dev/null || die "Smontaggio fallito: chiudi i programmi che usano la SD (file manager, terminali aperti in quella cartella) e riprova."
+    disk=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n 1 || true)
+    if [[ -n "$disk" ]]; then
+        udisksctl power-off -b "/dev/$disk" > /dev/null 2>&1 || true
+    fi
+    ok "SD smontata: ora puoi estrarla in sicurezza."
+}
+
+show_status() {
+    echo ""
+    echo -e "${BOLD}${CYAN}  SDREAM v${VERSION} — Stato${NC}"
+    echo -e "  ─────────────────────────────────────────"
+    if [[ -n "$SD_PATH" && -d "$SD_PATH" ]]; then
+        echo -e "  ${GREEN}SD Card:${NC}       $SD_PATH"
+        echo -e "  ${GREEN}Spazio libero:${NC} $(df -h --output=avail "$SD_PATH" | tail -n 1 | tr -d ' ')"
+        local fs
+        fs=$(findmnt -no FSTYPE -T "$SD_PATH" 2>/dev/null || true)
+        [[ -n "$fs" ]] && echo -e "  ${GREEN}Filesystem:${NC}    $fs ($(sd_device))"
+        if sd_is_readonly; then
+            echo -e "  ${RED}Stato:${NC}         SOLA LETTURA — probabile filesystem danneggiato, esegui fsck.fat"
+        fi
+    else
+        echo -e "  ${YELLOW}SD Card:${NC}       non impostata o non montata (${SD_PATH:-—})"
+    fi
+    echo -e "  ${GREEN}Menu engine:${NC}   $MENU_ENGINE"
+    local a
+    if a=$(find_asset gdmenu.tar.gz); then
+        echo -e "  ${GREEN}gdmenu.tar.gz:${NC} $a"
+    else
+        echo -e "  ${YELLOW}gdmenu.tar.gz:${NC} non trovato"
+    fi
+    if [[ -n "$SD_PATH" && -f "$SD_PATH/01/track01.iso" ]]; then
+        echo -e "  ${GREEN}Cartella 01:${NC}   menu installato"
+    elif [[ -n "$SD_PATH" && -d "$SD_PATH" ]]; then
+        echo -e "  ${YELLOW}Cartella 01:${NC}   menu non installato (esegui 'init')"
+    fi
+    local t missing=""
+    for t in isoinfo genisoimage python3; do command -v "$t" &>/dev/null || missing+=" $t"; done
+    [[ -n "$missing" ]] && echo -e "  ${RED}Mancano:${NC}      $missing  (sudo apt install genisoimage python3)"
+    echo ""
+}
+
 show_help() {
-    echo ""
     echo -e "${BOLD}${CYAN}  SDREAM v${VERSION}${NC} — Gestore immagini Dreamcast per GDEMU"
-    echo -e "  by B3LZ3BU · rymstudio 2025"
+    echo -e "  by B3LZ3BU · rymstudio 2025-2026 https://www.rymstudio.it"
     echo ""
-    echo -e "${BOLD}  Comandi disponibili:${NC}"
-    echo ""
+    echo -e "${BOLD}  Gestione SD Card:${NC}"
     printf "  ${GREEN}%-30s${NC} %s\n" "set-sd <percorso>"         "Imposta la directory della SD Card"
+    printf "  ${GREEN}%-30s${NC} %s\n" "init"                      "Installa GDMenu nella cartella 01 e crea GDEMU.ini"
     printf "  ${GREEN}%-30s${NC} %s\n" "scan"                      "Scansiona la SD Card"
     printf "  ${GREEN}%-30s${NC} %s\n" "list"                      "Mostra la lista dei giochi"
-    printf "  ${GREEN}%-30s${NC} %s\n" "init"                      "Inizializza la SD Card con GDMenu"
-    printf "  ${GREEN}%-30s${NC} %s\n" "add <file> [true|false]"   "Aggiunge un gioco (default: numerato)"
-    printf "  ${GREEN}%-30s${NC} %s\n" "add-folder <dir> [true]"   "Aggiunge tutti i giochi da una cartella"
+    printf "  ${GREEN}%-30s${NC} %s\n" "status"                    "Mostra la configurazione corrente"
+    printf "  ${GREEN}%-30s${NC} %s\n" "eject"                     "Smonta la SD in sicurezza prima di estrarla"
+    echo ""
+    echo -e "${BOLD}  Gestione giochi:${NC}"
+    printf "  ${GREEN}%-30s${NC} %s\n" "add <file>"                "Aggiunge un gioco (.gdi .cdi .ccd .mds .iso)"
+    printf "  ${GREEN}%-30s${NC} %s\n" "add-folder <cartella>"     "Aggiunge tutti i giochi di una cartella (anche sottocartelle)"
     printf "  ${GREEN}%-30s${NC} %s\n" "remove <numero>"           "Rimuove un gioco"
-    printf "  ${GREEN}%-30s${NC} %s\n" "rename <numero> \"Nome\""  "Rinomina un gioco"
-    printf "  ${GREEN}%-30s${NC} %s\n" "reorder"                   "Riordina numericamente le cartelle"
-    printf "  ${GREEN}%-30s${NC} %s\n" "numbered"                  "Converte cartelle in formato numerico"
-    printf "  ${GREEN}%-30s${NC} %s\n" "menu"                      "Rigenera il menu GDMenu (richiede sudo)"
+    printf "  ${GREEN}%-30s${NC} %s\n" "rename <numero> \"Nome\""  "Rinomina un gioco nel menu"
+    printf "  ${GREEN}%-30s${NC} %s\n" "reorder"                   "Rinumera le cartelle senza buchi"
+    printf "  ${GREEN}%-30s${NC} %s\n" "numbered"                  "Converte cartelle con nome in cartelle numerate"
     printf "  ${GREEN}%-30s${NC} %s\n" "fix-titles"                "Ripara titoli mancanti o non validi"
-    printf "  ${GREEN}%-30s${NC} %s\n" "help"                      "Mostra questa guida"
+    printf "  ${GREEN}%-30s${NC} %s\n" "read-ipbin <numero>"       "Rilegge titolo/regione/VGA dall'IP.BIN del gioco"
+    printf "  ${GREEN}%-30s${NC} %s\n" "set-vga <numero> <0|1>"    "Imposta flag VGA (1) o TV/CRT (0)"
+    printf "  ${GREEN}%-30s${NC} %s\n" "menu"                      "Rigenera il menu GDMenu"
     echo ""
     echo -e "${BOLD}  Esempi:${NC}"
-    echo "    $0 set-sd /media/sdcard"
+    echo "    $0 set-sd /media/\$USER/DREAMCAST"
     echo "    $0 init"
-    echo "    $0 add \"/path/to/SonicAdventure.gdi\" true"
-    echo "    $0 add-folder /path/games/"
-    echo "    sudo $0 menu"
+    echo "    $0 add-folder ~/Giochi/Dreamcast"
+    echo "    $0 rename 04 \"Street Fighter III 3rd Strike\""
     echo ""
     echo -e "${BOLD}  Note:${NC}"
-    echo "    · I file principali vengono rinominati in 'disc.ext' per GDEMU"
-    echo "    · La cartella 01 è riservata per GDMenu"
-    echo "    · I comandi 'menu' e 'init' richiedono sudo (montaggio ISO)"
-    echo "    · 'fix-titles' ripara SD preparate senza info.txt corretti"
-    echo "    · Dipendenze: genisoimage oppure mkisofs"
+    echo "    · Non serve più sudo per nessun comando"
+    echo "    · La cartella 01 è riservata al menu"
+    echo "    · gdmenu.tar.gz va messo accanto allo script, nella cartella corrente o in ~/.gdemu_mini"
+    echo "    · Dipendenze: genisoimage (fornisce anche isoinfo), python3"
     echo ""
 }
 
 # ── Dispatcher ───────────────────────────────────────────────────────────────
-case "${1:-}" in
-    set-sd)
-        [[ -z "${2:-}" ]] && echo -e "${RED}Errore: Percorso non specificato!${NC}" && exit 1
-        set_sd "$2"
-        ;;
-    init)
-        init_sd
-        ;;
-    scan)
-        scan_sd
-        ;;
-    list)
-        scan_sd
-        list_games
-        ;;
-    add)
-        [[ -z "${2:-}" ]] && echo -e "${RED}Errore: File non specificato!${NC}" && exit 1
-        add_game "$2" "${3:-true}"
-        ;;
-    add-folder)
-        [[ -z "${2:-}" ]] && echo -e "${RED}Errore: Cartella non specificata!${NC}" && exit 1
-        add_folder "$2" "${3:-true}"
-        ;;
-    remove)
-        remove_game "${2:-}"
-        ;;
-    rename)
-        rename_game "${2:-}" "${3:-}"
-        ;;
-    reorder)
-        reorder_games
-        ;;
-    numbered)
-        convert_to_numbered
-        ;;
-    menu)
-        update_gdmenu_list
-        ;;
-    fix-titles)
-        fix_titles
-        ;;
-    help|--help|-h)
-        show_help
-        ;;
-    *)
-        show_help
-        ;;
+if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    warn "Nota: da SDream 1.5 sudo non è più necessario."
+fi
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+    set-sd)      [[ -n "${1:-}" ]] || die "Percorso non specificato."; set_sd "$1" ;;
+    set-menu)    set_menu_engine "${1:-}" ;;
+    migrate)     migrate_menu "${1:-}" ;;
+    init)        init_sd ;;
+    scan)        scan_sd ;;
+    list)        list_games ;;
+    status)      show_status ;;
+    eject)       eject_sd ;;
+    add)         [[ -n "${1:-}" ]] || die "File non specificato."; add_game "$1" ;;
+    add-folder)  [[ -n "${1:-}" ]] || die "Cartella non specificata."; add_folder "$1" ;;
+    remove)      remove_game "${1:-}" ;;
+    rename)      rename_game "${1:-}" "${2:-}" ;;
+    reorder)     reorder_games ;;
+    numbered)    convert_to_numbered ;;
+    menu)        require_sd_rw; update_menu; sync_sd ;;
+    fix-titles)  fix_titles ;;
+    read-ipbin)  read_ipbin_cmd "${1:-}" ;;
+    set-vga)     set_vga "${1:-}" "${2:-}" ;;
+    help|--help|-h) show_help ;;
+    version|--version|-v) echo "SDREAM v$VERSION" ;;
+    *)           show_help; die "Comando sconosciuto: '$cmd'" ;;
 esac
