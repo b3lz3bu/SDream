@@ -14,7 +14,7 @@ Questa periferica è facilmente acquistabile sui principali shop online di elett
 
 Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante in ambiente Linux. Analizzato il funzionamento del tool GD-SDMaker per Windows ho immaginato di poterlo realizzare in maniera analoga anche su Linux. Non sono uno sviluppatore e mi sono arrangiato con la bash: questo ha portato a dei compromessi, ma il risultato funziona.
 
-![sdream_v12_scr001](sdream_v12_scr001.png)
+![sdream_v15_scr001](sdream_v15_scr001.png)
 
 ---
 
