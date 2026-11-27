@@ -1,4 +1,4 @@
-##### SDream V 1.2 by rymstudio
+##### SDream V 1.5.1 by rymstudio
 
 SDream è uno script bash che vi permette di creare e gestire archivi di giochi/ROM per Sega Dreamcast da utilizzare su GDEMU attraverso una memoria di archiviazione SD.
 
@@ -18,15 +18,39 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 
 ---
 
+**Novità della versione 1.5.1** (rispetto alla 1.3)
+
+- **Niente più `sudo`**: tutti i comandi, compresi `init` e `menu`, funzionano come utente normale.
+- **Menu più fedele**: il file `LIST.INI` ha lo stesso formato di GD MENU Card Manager e riporta versione, data, regione e numero di disco reali di ogni gioco (i giochi su più dischi compaiono come "2/4" e non più come "1/1").
+- **Titoli ufficiali**: il nome mostrato nel menu viene letto dall'IP.BIN del gioco, anche nei CDI con tracce audio. I nomi file come `Capcom vs. SNK (USA)[RDC]` diventano `CAPCOM VS. SNK`. I titoli impostati a mano con `rename` non vengono mai toccati.
+- **Import più affidabile**: corretti i formati CCD e MDS (prima non partivano su GDEMU), i GDI con spazi nei nomi delle tracce e le cartelle con tracce `.iso`. `add-folder` cerca anche nelle sottocartelle e non crea doppioni se rilanciato.
+- **Interruzioni sicure**: se una copia si interrompe (Ctrl+C, SD piena, cavo staccato) non restano giochi a metà nel menu; i residui vengono ripuliti al comando successivo.
+- **SD danneggiata**: se la SD diventa di sola lettura, SDream si ferma e spiega come ripararla con `fsck.fat`.
+- **Nuovi comandi**: `eject` (smonta la SD in sicurezza), `status`, `read-ipbin`, `set-vga`, `version`.
+- **`reorder` e `numbered` istantanei**: le cartelle vengono rinominate invece di essere copiate.
+- **Formato CHD**: non è supportato da GDEMU; ora viene segnalato invece di essere copiato inutilmente.
+
+**Aggiornare da una versione precedente**
+
+Le SD preparate con le versioni precedenti si usano senza ricominciare da capo:
+
+1. sostituisci lo script con quello nuovo;
+2. lancia una volta `./sdream.sh menu` (senza `sudo`): legge l'IP.BIN dei giochi, sistema i titoli e rigenera il menu. La prima volta può richiedere qualche minuto, poi è istantaneo;
+3. controlla il risultato con `./sdream.sh list`.
+
+Il file `GDEMU.ini` creato dalle versioni precedenti conteneva opzioni non riconosciute da GDEMU: viene sostituito automaticamente al prossimo `init`. Un `GDEMU.ini` scritto da voi non viene invece toccato.
+
+---
+
 **Installazione e compatibilità**
 
-SDream è sviluppato su piattaforma Debian-like, testato su Linux Mint, Ubuntu, Pop-OS e Debian (con `sudo` abilitato). Alcuni comandi richiedono i privilegi di amministratore (`sudo`) per funzionare, in particolare `init` e `menu`, che si occupano rispettivamente dell'inizializzazione della scheda SD e della rigenerazione del menu di selezione dei giochi.
+SDream è sviluppato su piattaforma Debian-like, testato su Linux Mint, Ubuntu, Pop-OS e Debian. Dalla versione 1.5 **nessun comando richiede più `sudo`**: il menu viene rigenerato senza montare l'ISO.
 
 Per funzionare SDream ha bisogno di alcuni strumenti e file esterni:
 
-- **`genisoimage`** — strumento per la creazione di file `.iso`. Lo script ne verifica la presenza e in caso contrario suggerisce l'installazione tramite `apt`. Maggiori informazioni: https://linux.die.net/man/1/genisoimage
-
-- **`gdmenu.tar.gz`** — contiene i file necessari per il boot e il caricamento del menu di selezione titoli all'avvio su Dreamcast. Deve essere scaricato e trovarsi nella stessa cartella dello script `sdream.sh`. Potete recuperarlo con:
+- **`genisoimage`** — fornisce `genisoimage` (creazione della ISO del menu) e `isoinfo` (lettura della ISO esistente). Installazione: `sudo apt install genisoimage`
+- **`python3`** — usato per leggere i metadati (titolo, regione, VGA) dall'IP.BIN dei giochi. È già presente in tutte le distribuzioni moderne.
+- **`gdmenu.tar.gz`** — contiene i file di boot del menu GDMenu (cartella `01`). Va messo nella stessa cartella dello script, nella cartella da cui lanci il comando oppure in `~/.gdemu_mini/`:
 
   ```bash
   wget https://www.rymstudio.it/sdream/gdmenu.tar.gz
@@ -36,212 +60,110 @@ Per comodità, di seguito uno script che automatizza l'installazione e il recupe
 
 ```bash
 #!/bin/bash
-
-echo "Creo cartella sdream..."
 mkdir sdream && cd sdream
-
-echo "Scarico gdmenu da rymstudio.it..."
 wget https://www.rymstudio.it/sdream/gdmenu.tar.gz
-
-echo "Scarico SDream da rymstudio.it..."
 wget https://www.rymstudio.it/sdream/sdream.tar.gz
-
-echo "Installo genisoimage..."
-sudo apt install genisoimage -y
-
-echo "Decomprimo l'archivio di SDream..."
-tar -xzvf sdream.tar.gz
-
-echo "Rendo eseguibile SDream..."
+sudo apt install genisoimage python3 -y
+tar -xzvf sdream.tar.gz && rm sdream.tar.gz
 chmod +x sdream.sh
-rm sdream.tar.gz
-
 echo "Installazione completata!"
-```
-
----
-
-**Come utilizzare SDream**
-
-Lanciando `./sdream.sh` senza parametri, oppure con `--help` o `-h`, si ottiene il riepilogo dei comandi disponibili:
-
-```
-  SDREAM v1.2 — Gestore immagini Dreamcast per GDEMU
-  by B3LZ3BU · rymstudio 2025
-
-  Comandi disponibili:
-
-  set-sd <percorso>              Imposta la directory della SD Card
-  scan                           Scansiona la SD Card
-  list                           Mostra la lista dei giochi
-  init                           Inizializza la SD Card con GDMenu
-  add <file> [true|false]        Aggiunge un gioco (default: numerato)
-  add-folder <dir>               Aggiunge tutti i giochi da una cartella
-  remove <numero>                Rimuove un gioco
-  rename <numero> "Nome"         Rinomina un gioco
-  reorder                        Riordina numericamente le cartelle
-  numbered                       Converte cartelle in formato numerico
-  menu                           Rigenera il menu GDMenu (richiede sudo)
-  fix-titles                     Ripara titoli mancanti o non validi
-  help                           Mostra questa guida
-
-  Note:
-    · I file principali vengono rinominati in 'disc.ext' per compatibilità GDEMU
-    · La cartella 01 è riservata per GDMenu
-    · I comandi 'menu' e 'init' richiedono sudo (montaggio ISO)
-    · 'fix-titles' ripara SD preparate senza info.txt corretti
-    · Dipendenze: genisoimage oppure mkisofs
 ```
 
 ---
 
 **Flusso di lavoro tipico**
 
-Il modo più rapido per inizializzare una SD e caricare tutti i giochi in una volta sola:
-
 ```bash
-# 1. Imposta il percorso della SD Card
+# 1. Imposta il percorso della SD Card (formattata FAT32)
 ./sdream.sh set-sd /media/utente/nome_sd
 
-# 2. Inizializza la SD con GDMenu (richiede sudo)
-sudo ./sdream.sh init
+# 2. Inizializza la SD con GDMenu
+./sdream.sh init
 
-# 3. Aggiungi i giochi da una cartella sorgente
+# 3. Aggiungi i giochi da una cartella sorgente (il menu si aggiorna da solo)
 ./sdream.sh add-folder /home/utente/miei_giochi_dreamcast
 
-# 4. Rigenera il menu (richiede sudo)
-sudo ./sdream.sh menu
-
-# 5. Verifica il risultato
+# 4. Verifica il risultato
 ./sdream.sh list
 ```
+
+Prima di estrarre la SD usa sempre:
+
+```bash
+./sdream.sh eject
+```
+
+Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in sola lettura" più sotto).
 
 ---
 
 **Riferimento comandi**
 
-**`set-sd`** — definisce il percorso di mount della scheda SD per la sessione di lavoro. La SD deve essere formattata in FAT32 (operazione non inclusa nello script).
+**`set-sd <percorso>`** — imposta il percorso di mount della SD (salvato in `~/.gdemu_mini/config.conf`). Avvisa se la SD non è FAT32.
 
-```bash
-./sdream.sh set-sd /media/utente/nome_sd
-```
+**`init`** — installa GDMenu nella cartella `01`, crea `GDEMU.ini` (se non esiste già) e genera il menu. Se in `01` c'era un gioco, viene spostato nel primo numero libero.
 
-Il percorso viene salvato in `~/.gdemu_mini/config.conf` e riutilizzato nelle sessioni successive. Il comando funziona correttamente anche quando lo script è eseguito con `sudo`.
+**`scan` / `list`** — scansiona la SD e mostra numero cartella, titolo, dimensione e formato di ogni gioco, più lo spazio libero.
 
----
+**`eject`** — sincronizza e smonta la SD in sicurezza, pronta per essere estratta.
 
-**`scan`** — esegue una scansione del contenuto della scheda SD al percorso impostato con `set-sd`. Le cartelle di sistema (`.Trash`, `System Volume Information`, ecc.) vengono ignorate automaticamente.
+**`status`** — mostra SD impostata, spazio libero, filesystem, presenza di `gdmenu.tar.gz` e delle dipendenze.
 
-```
-Scansione della SD Card in corso...
-Trovati 24 giochi nella SD Card.
-```
+**`add <file>`** — aggiunge un singolo gioco nel primo numero libero. Titolo, regione, flag VGA e numero disco vengono letti dall'IP.BIN del gioco; se non è leggibile si usa il nome del file (es. `Soul Calibur (USA) [!].cdi` → `Soul Calibur`, regione USA).
 
----
+**`add-folder <cartella>`** — cerca ricorsivamente tutte le immagini nella cartella (file sciolti, una sottocartella per gioco, o misti) e le importa. Le tracce dei `.gdi` (anche se si chiamano `track03.iso`) non vengono scambiate per giochi, e i giochi già presenti sulla SD vengono saltati: puoi rilanciare il comando senza creare doppioni. Al termine mostra l'elenco degli eventuali giochi non importati.
 
-**`list`** — mostra la lista dei giochi presenti sulla SD con numero cartella, titolo, dimensione e formato.
+**`remove <numero>`** — rimuove il gioco indicato (senza conferma) e aggiorna il menu. Accetta `4` oppure `04`.
 
-```
-#     TITOLO                                     DIM.       TIPO
-───────────────────────────────────────────────────────────────────
-01    GDMENU                                     1 MB       GDI
-02    SOUL CALIBUR                               1 GB       CDI
-03    STREET FIGHTER III - 3RD STRIKE            1 GB       CDI
-04    MARVEL VS. CAPCOM 2                        1 GB       CDI
-...
+**`rename <numero> "Nome"`** — cambia il titolo mostrato nel menu.
 
-Totale: 24 giochi
-```
+**`reorder`** — rinumera le cartelle da `02` senza buchi. Usa solo rinomine, quindi è istantaneo anche con SD piene.
 
----
+**`numbered`** — converte cartelle con un nome (es. `Sonic Adventure/`) in cartelle numerate, in coda a quelle esistenti, usando il nome come titolo.
 
-**`init`** — richiede `sudo`. Inizializza la SD Card installando GDMenu nella cartella `01`, creando il file `GDEMU.ini` con la configurazione standard e generando il menu di selezione giochi.
+**`menu`** — rigenera `LIST.INI` dentro `01/track01.iso`. Normalmente non serve: lo fanno già tutti i comandi che modificano la SD.
 
-```bash
-sudo ./sdream.sh init
-```
+**`fix-titles`** — ripara i titoli mancanti o generici (`disc`, `Game 05`…) leggendo l'IP.BIN o il nome del file originale.
 
-Richiede che il file `gdmenu.tar.gz` si trovi nella stessa cartella dello script.
+**`read-ipbin <numero>`** — rilegge i metadati dall'IP.BIN e sovrascrive il titolo con quello ufficiale.
 
----
-
-**`add`** — aggiunge un singolo file di gioco alla SD Card con numerazione automatica. Supporta i formati `.gdi`, `.cdi`, `.iso`, `.ccd`, `.mds`, `.chd`. Per i formati multi-file (GDI, CCD, MDS) vengono copiati automaticamente anche i file associati (tracce, `.img`, `.mdf`).
-
-```bash
-./sdream.sh add /home/utente/giochi/SonicAdventure.gdi
-```
-
----
-
-**`add-folder`** — analizza una cartella sorgente e importa tutti i giochi trovati, gestendo automaticamente due layout:
-
-- **File flat** — immagini `.cdi`, `.gdi`, ecc. direttamente nella root della cartella sorgente
-- **Sottocartelle per gioco** — ogni gioco in una propria sottocartella (es. come scaricati da alcuni archivi)
-
-I due layout possono coesistere nella stessa cartella sorgente senza generare duplicati.
-
-```bash
-./sdream.sh add-folder /home/utente/miei_giochi_dreamcast
-```
-
-Al termine viene aggiornato automaticamente il menu GDMenu (richiede `sudo` per il montaggio dell'ISO).
-
----
-
-**`remove`** — rimuove dalla SD il gioco indicato tramite il suo numero di cartella, previa conferma interattiva. Dopo la rimozione il menu viene rigenerato automaticamente.
-
-```bash
-./sdream.sh remove 04
-```
-
----
-
-**`rename`** — modifica il titolo visualizzato nel menu GDMenu per un gioco specifico.
-
-```bash
-./sdream.sh rename 04 "Street Fighter 3 - 3rd Strike"
-```
-
----
-
-**`reorder`** — riassegna i numeri delle cartelle in sequenza continua a partire da `02`, eliminando eventuali buchi nella numerazione (ad esempio dopo una rimozione). Rigenera il menu al termine.
-
-```bash
-./sdream.sh reorder
-```
-
----
-
-**`numbered`** — converte le cartelle presenti sulla SD in formato numerico progressivo. Utile se sulla SD esistono cartelle con nomi non numerici, non supportati da GDEMU.
-
----
-
-**`menu`** — rigenera il file `list.ini` all'interno di `track01.iso` nella cartella `01`. Richiede `sudo` perché necessita di montare l'ISO in loopback. Va eseguito ogni volta che si aggiungono, rimuovono o rinominano giochi.
-
-```bash
-sudo ./sdream.sh menu
-```
-
----
-
-**`fix-titles`** — esamina tutte le cartelle gioco sulla SD e ripara i file `info.txt` mancanti o con titoli non validi (ad esempio cartelle copiate manualmente o preparate con versioni precedenti dello script). Al termine rigenera automaticamente il menu se sono state apportate correzioni.
-
-```bash
-./sdream.sh fix-titles
-```
+**`set-vga <numero> <0|1>`** — forza il flag VGA (1) o TV/CRT (0) per un gioco.
 
 ---
 
 **Formati supportati**
 
-| Formato | Estensione | Note |
+| Formato | Estensione | Cosa viene copiato sulla SD |
 |---------|-----------|------|
-| GD-Rom Image | `.gdi` | Formato nativo Dreamcast, multi-traccia. Vengono copiate tutte le tracce associate. |
-| DiscJuggler | `.cdi` | Formato più diffuso per backup Dreamcast. |
-| ISO 9660 | `.iso` | Immagini standard. |
-| CloneCD | `.ccd` | Copia automatica di `.img` e `.sub` associati. |
-| Media Descriptor | `.mds` | Copia automatica del `.mdf` associato. |
-| Compressed Hunks | `.chd` | Formato compresso supportato da GDEMU recenti. |
+| GD-Rom Image | `.gdi` | `disc.gdi` + `track01.bin`, `track02.raw`… (nomi delle tracce normalizzati, anche se nel .gdi originale contengono spazi) |
+| DiscJuggler | `.cdi` | `disc.cdi` |
+| CloneCD | `.ccd` | `disc.ccd` + `disc.img` (+ `disc.sub`) |
+| Media Descriptor | `.mds` | `disc.mds` + `disc.mdf` |
+| ISO 9660 | `.iso` | `disc.iso` |
+
+Il formato **CHD non è supportato da GDEMU**: i file `.chd` vengono segnalati e saltati. Puoi convertirli in GDI con `chdman extractcd -i gioco.chd -o gioco.gdi`.
+
+---
+
+**SD in sola lettura / filesystem danneggiato**
+
+Se la SD viene estratta senza smontarla, il filesystem FAT può danneggiarsi. Linux se ne accorge durante una scrittura e rimonta la SD in sola lettura: SDream si ferma e mostra come ripararla. In sintesi (sostituisci `/dev/sdX1` con il dispositivo indicato da `./sdream.sh status`):
+
+```bash
+udisksctl unmount -b /dev/sdX1
+sudo fsck.fat -n /dev/sdX1      # solo controllo
+sudo fsck.fat -a -w /dev/sdX1   # riparazione
+```
+
+Poi reinserisci la SD e rilancia `./sdream.sh menu`.
+
+---
+
+**Robustezza**
+
+- Ogni gioco viene copiato in una cartella nascosta e reso visibile solo a copia completata: se interrompi (Ctrl+C, SD piena, cavo staccato) non restano giochi a metà nel menu. I residui vengono ripuliti automaticamente al comando successivo.
+- La nuova `track01.iso` viene generata in una cartella temporanea e sostituita solo se la creazione è riuscita.
+- Prima di ogni copia viene controllato lo spazio libero sulla SD.
 
 ---
 
