@@ -82,8 +82,14 @@ Aprite un nuovo terminale (o ricaricate la shell come indicato sopra) e provate:
 # Deve restituire il percorso dove è installato lo script
 which sdream
 
+# Deve mostrare la versione installata (es. SDREAM v1.5.1)
+sdream version
+
 # Deve mostrare la guida dei comandi
 sdream help
+
+# Controlla SD, gdmenu.tar.gz e dipendenze
+sdream status
 ```
 
 Se `which sdream` restituisce il percorso corretto, l'installazione è riuscita.
@@ -102,7 +108,9 @@ cp ~/SDream/sdream.sh ~/.local/bin/sdream
 sudo cp ~/SDream/sdream.sh /usr/local/bin/sdream
 ```
 
-Non è necessario toccare nulla altro: il comando `sdream` continuerà a funzionare con la nuova versione.
+Verifica con `sdream version` che la versione sia quella nuova. La configurazione (percorso della SD) resta quella salvata in `~/.gdemu_mini`.
+
+Se arrivi da una versione precedente alla 1.5, lancia una volta `sdream menu` (senza `sudo`) per aggiornare titoli e menu delle SD già preparate: i dettagli sono nella sezione "Aggiornare da una versione precedente" del readme.
 
 ---
 

@@ -18,6 +18,30 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 
 ---
 
+**Novità della versione 1.5.1** (rispetto alla 1.3)
+
+- **Niente più `sudo`**: tutti i comandi, compresi `init` e `menu`, funzionano come utente normale.
+- **Menu più fedele**: il file `LIST.INI` ha lo stesso formato di GD MENU Card Manager e riporta versione, data, regione e numero di disco reali di ogni gioco (i giochi su più dischi compaiono come "2/4" e non più come "1/1").
+- **Titoli ufficiali**: il nome mostrato nel menu viene letto dall'IP.BIN del gioco, anche nei CDI con tracce audio. I nomi file come `Capcom vs. SNK (USA)[RDC]` diventano `CAPCOM VS. SNK`. I titoli impostati a mano con `rename` non vengono mai toccati.
+- **Import più affidabile**: corretti i formati CCD e MDS (prima non partivano su GDEMU), i GDI con spazi nei nomi delle tracce e le cartelle con tracce `.iso`. `add-folder` cerca anche nelle sottocartelle e non crea doppioni se rilanciato.
+- **Interruzioni sicure**: se una copia si interrompe (Ctrl+C, SD piena, cavo staccato) non restano giochi a metà nel menu; i residui vengono ripuliti al comando successivo.
+- **SD danneggiata**: se la SD diventa di sola lettura, SDream si ferma e spiega come ripararla con `fsck.fat`.
+- **Nuovi comandi**: `eject` (smonta la SD in sicurezza), `status`, `read-ipbin`, `set-vga`, `version`.
+- **`reorder` e `numbered` istantanei**: le cartelle vengono rinominate invece di essere copiate.
+- **Formato CHD**: non è supportato da GDEMU; ora viene segnalato invece di essere copiato inutilmente.
+
+**Aggiornare da una versione precedente**
+
+Le SD preparate con le versioni precedenti si usano senza ricominciare da capo:
+
+1. sostituisci lo script con quello nuovo;
+2. lancia una volta `./sdream.sh menu` (senza `sudo`): legge l'IP.BIN dei giochi, sistema i titoli e rigenera il menu. La prima volta può richiedere qualche minuto, poi è istantaneo;
+3. controlla il risultato con `./sdream.sh list`.
+
+Il file `GDEMU.ini` creato dalle versioni precedenti conteneva opzioni non riconosciute da GDEMU: viene sostituito automaticamente al prossimo `init`. Un `GDEMU.ini` scritto da voi non viene invece toccato.
+
+---
+
 **Installazione e compatibilità**
 
 SDream è sviluppato su piattaforma Debian-like, testato su Linux Mint, Ubuntu, Pop-OS e Debian. Dalla versione 1.5 **nessun comando richiede più `sudo`**: il menu viene rigenerato senza montare l'ISO.
