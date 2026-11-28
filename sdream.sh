@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # SDREAM - by B3LZ3BU - rymstudio 2025/2026 - v1.5.1
+# Sito: https://www.rymstudio.it/sdream  -  Sorgenti: https://github.com/b3lz3bu/SDream
 # Gestisce file immagine Dreamcast per GDEMU da riga di comando (GDMenu).
 #
 # Struttura della SD prodotta (compatibile con GD MENU Card Manager):
