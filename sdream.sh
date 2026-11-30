@@ -1619,7 +1619,7 @@ show_help() {
     echo "    $0 set-sd /media/\$USER/DREAMCAST"
     echo "    $0 init"
     echo "    $0 add-folder ~/Giochi/Dreamcast"
-    echo "    $0 rename 04 \"Street Fighter III 3rd Strike\""
+    echo "    $0 rename 04 \"Nome Gioco\""
     echo ""
     echo -e "${BOLD}  Note:${NC}"
     echo "    · Non serve più sudo per nessun comando"
