@@ -1,4 +1,4 @@
-##### SDream V 1.5.1 by rymstudio
+##### SDream V 1.6.0 by rymstudio
 
 SDream è uno script bash che vi permette di creare e gestire archivi di giochi/ROM per Sega Dreamcast da utilizzare su GDEMU attraverso una memoria di archiviazione SD.
 
@@ -17,6 +17,13 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 ![sdream_v15_scr001](sdream_v15_scr001.png)
 
 ---
+
+**Novità della versione 1.6.0**
+
+- **CHD supportati**: i giochi in formato `.chd` vengono convertiti automaticamente in GDI durante l'importazione (serve `chdman`, pacchetto `mame-tools`).
+- **Archivi compressi**: puoi aggiungere direttamente file `.zip`, `.7z` e `.rar`. SDream li estrae in una cartella temporanea sul PC, importa i giochi che contengono (anche più dischi nello stesso archivio) e poi cancella i file estratti. Gli archivi che non contengono giochi Dreamcast vengono ignorati senza essere estratti.
+- **Nuovo comando `sort`**: riordina i giochi in ordine alfabetico; i giochi su più dischi restano in sequenza (disco 1, disco 2…).
+- **Nuovo comando `search`**: cerca un gioco per titolo, senza badare a maiuscole e punteggiatura.
 
 **Novità della versione 1.5.1** (rispetto alla 1.3)
 
@@ -50,6 +57,8 @@ Per funzionare SDream ha bisogno di alcuni strumenti e file esterni:
 
 - **`genisoimage`** — fornisce `genisoimage` (creazione della ISO del menu) e `isoinfo` (lettura della ISO esistente). Installazione: `sudo apt install genisoimage`
 - **`python3`** — usato per leggere i metadati (titolo, regione, VGA) dall'IP.BIN dei giochi. È già presente in tutte le distribuzioni moderne.
+- **`mame-tools`** (facoltativo) — fornisce `chdman`, necessario solo per importare giochi in formato CHD. Installazione: `sudo apt install mame-tools`
+- **`p7zip-full`** (facoltativo) — necessario solo per importare giochi da archivi `.zip`, `.7z` e `.rar`. Installazione: `sudo apt install p7zip-full`
 - **`gdmenu.tar.gz`** — contiene i file di boot del menu GDMenu (cartella `01`). Va messo nella stessa cartella dello script, nella cartella da cui lanci il comando oppure in `~/.gdemu_mini/`:
 
   ```bash
@@ -63,7 +72,7 @@ Per comodità, di seguito uno script che automatizza l'installazione e il recupe
 mkdir sdream && cd sdream
 wget https://www.rymstudio.it/sdream/gdmenu.tar.gz
 wget https://www.rymstudio.it/sdream/sdream.tar.gz
-sudo apt install genisoimage python3 -y
+sudo apt install genisoimage python3 mame-tools p7zip-full -y
 tar -xzvf sdream.tar.gz && rm sdream.tar.gz
 chmod +x sdream.sh
 echo "Installazione completata!"
@@ -109,13 +118,17 @@ Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in s
 
 **`status`** — mostra SD impostata, spazio libero, filesystem, presenza di `gdmenu.tar.gz` e delle dipendenze.
 
-**`add <file>`** — aggiunge un singolo gioco nel primo numero libero. Titolo, regione, flag VGA e numero disco vengono letti dall'IP.BIN del gioco; se non è leggibile si usa il nome del file (es. `Soul Calibur (USA) [!].cdi` → `Soul Calibur`, regione USA).
+**`add <file>`** — aggiunge un singolo gioco nel primo numero libero. Accetta anche file `.chd` e archivi `.zip`, `.7z`, `.rar`. Titolo, regione, flag VGA e numero disco vengono letti dall'IP.BIN del gioco; se non è leggibile si usa il nome del file (es. `Soul Calibur (USA) [!].cdi` → `Soul Calibur`, regione USA).
 
-**`add-folder <cartella>`** — cerca ricorsivamente tutte le immagini nella cartella (file sciolti, una sottocartella per gioco, o misti) e le importa. Le tracce dei `.gdi` (anche se si chiamano `track03.iso`) non vengono scambiate per giochi, e i giochi già presenti sulla SD vengono saltati: puoi rilanciare il comando senza creare doppioni. Al termine mostra l'elenco degli eventuali giochi non importati.
+**`add-folder <cartella>`** — cerca ricorsivamente tutte le immagini nella cartella (file sciolti, una sottocartella per gioco, o misti), compresi CHD e archivi compressi, e le importa. Le tracce dei `.gdi` (anche se si chiamano `track03.iso`) non vengono scambiate per giochi, e i giochi già presenti sulla SD vengono saltati: puoi rilanciare il comando senza creare doppioni. Al termine mostra l'elenco degli eventuali giochi non importati.
 
 **`remove <numero>`** — rimuove il gioco indicato (senza conferma) e aggiorna il menu. Accetta `4` oppure `04`.
 
 **`rename <numero> "Nome"`** — cambia il titolo mostrato nel menu.
+
+**`search <testo>`** — cerca i giochi il cui titolo contiene il testo indicato (es. `./sdream.sh search sonic`) e ne mostra il numero di cartella.
+
+**`sort`** — rinumera i giochi in ordine alfabetico di titolo, così compaiono in ordine anche nel menu. Usa solo rinomine, quindi è istantaneo.
 
 **`reorder`** — rinumera le cartelle da `02` senza buchi. Usa solo rinomine, quindi è istantaneo anche con SD piene.
 
@@ -140,8 +153,10 @@ Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in s
 | CloneCD | `.ccd` | `disc.ccd` + `disc.img` (+ `disc.sub`) |
 | Media Descriptor | `.mds` | `disc.mds` + `disc.mdf` |
 | ISO 9660 | `.iso` | `disc.iso` |
+| MAME CHD | `.chd` | convertito in GDI: `disc.gdi` + tracce |
+| Archivi | `.zip` `.7z` `.rar` | il gioco contenuto, nel suo formato |
 
-Il formato **CHD non è supportato da GDEMU**: i file `.chd` vengono segnalati e saltati. Puoi convertirli in GDI con `chdman extractcd -i gioco.chd -o gioco.gdi`.
+GDEMU non legge direttamente i **CHD**: SDream li converte in GDI con `chdman` nella cartella `~/.cache/sdream` e copia sulla SD il risultato, quindi sul PC serve spazio libero pari alla dimensione del gioco estratto. Vale solo per i CHD di GD-ROM, che sono la quasi totalità dei giochi Dreamcast; i rari CHD di CD vanno convertiti in CDI con altri strumenti.
 
 ---
 

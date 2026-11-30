@@ -82,7 +82,7 @@ Aprite un nuovo terminale (o ricaricate la shell come indicato sopra) e provate:
 # Deve restituire il percorso dove è installato lo script
 which sdream
 
-# Deve mostrare la versione installata (es. SDREAM v1.5.1)
+# Deve mostrare la versione installata (es. SDREAM v1.6.0)
 sdream version
 
 # Deve mostrare la guida dei comandi
