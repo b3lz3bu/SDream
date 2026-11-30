@@ -23,6 +23,7 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 - **CHD supportati**: i giochi in formato `.chd` vengono convertiti automaticamente in GDI durante l'importazione (serve `chdman`, pacchetto `mame-tools`).
 - **Archivi compressi**: puoi aggiungere direttamente file `.zip`, `.7z` e `.rar`. SDream li estrae in una cartella temporanea sul PC, importa i giochi che contengono (anche più dischi nello stesso archivio) e poi cancella i file estratti. Gli archivi che non contengono giochi Dreamcast vengono ignorati senza essere estratti.
 - **Nuovo comando `sort`**: riordina i giochi in ordine alfabetico; i giochi su più dischi restano in sequenza (disco 1, disco 2…).
+- **Nuovo comando `remove-all`**: svuota la SD da tutti i giochi, con richiesta di conferma; il menu resta installato.
 - **Nuovo comando `search`**: cerca un gioco per titolo, senza badare a maiuscole e punteggiatura.
 
 **Novità della versione 1.5.1** (rispetto alla 1.3)
@@ -123,6 +124,8 @@ Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in s
 **`add-folder <cartella>`** — cerca ricorsivamente tutte le immagini nella cartella (file sciolti, una sottocartella per gioco, o misti), compresi CHD e archivi compressi, e le importa. Le tracce dei `.gdi` (anche se si chiamano `track03.iso`) non vengono scambiate per giochi, e i giochi già presenti sulla SD vengono saltati: puoi rilanciare il comando senza creare doppioni. Al termine mostra l'elenco degli eventuali giochi non importati.
 
 **`remove <numero>`** — rimuove il gioco indicato (senza conferma) e aggiorna il menu. Accetta `4` oppure `04`.
+
+**`remove-all`** — cancella **tutti** i giochi dalla SD. Mostra quanti giochi e quanto spazio verranno liberati e chiede di scrivere `CANCELLA` per confermare. Il menu (cartella `01`) e `GDEMU.ini` restano, quindi la SD è subito pronta per nuovi giochi.
 
 **`rename <numero> "Nome"`** — cambia il titolo mostrato nel menu.
 

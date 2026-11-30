@@ -1081,6 +1081,48 @@ remove_game() {
     msg "Suggerimento: usa '$0 reorder' per eliminare il buco nella numerazione."
 }
 
+# Cancella tutti i giochi dalla SD (cartelle 02, 03, ...). Il menu (01) e
+# GDEMU.ini restano: la SD è subito pronta per nuovi 'add'.
+# Chiede di digitare CANCELLA; con --yes non chiede (per uso negli script).
+remove_all_games() {
+    require_sd_rw
+    local -a dirs=()
+    mapfile -t dirs < <(list_game_dirs | awk '$0 != "01"')
+    if (( ${#dirs[@]} == 0 )); then
+        ok "Nessun gioco sulla SD."
+        return 0
+    fi
+
+    local d total=0
+    for d in "${dirs[@]}"; do
+        total=$(( total + $(du -sk "$SD_PATH/$d" | awk '{print $1}') ))
+    done
+    echo ""
+    warn "ATTENZIONE: verranno cancellati TUTTI i ${#dirs[@]} giochi della SD ($(format_size $(( total * 1024 ))))."
+    warn "Il menu (cartella 01) e GDEMU.ini restano. L'operazione non si può annullare."
+
+    if [[ "${1:-}" != "--yes" ]]; then
+        [[ -t 0 ]] || die "Conferma impossibile senza terminale: usa '$0 remove-all --yes'."
+        local answer=""
+        read -r -p "Per confermare scrivi CANCELLA (in maiuscolo) e premi Invio: " answer || true
+        if [[ "$answer" != "CANCELLA" ]]; then
+            ok "Annullato: nessun gioco cancellato."
+            return 0
+        fi
+    fi
+
+    msg "Cancellazione in corso..."
+    for d in "${dirs[@]}"; do
+        rm -rf -- "${SD_PATH:?}/$d" 2>/dev/null || sd_fail "$SD_PATH/$d"
+    done
+    # Residui di operazioni interrotte
+    find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -name '.sdream_*' -exec rm -rf {} + 2>/dev/null || true
+    if (( ${#dirs[@]} == 1 )); then ok "Cancellato 1 gioco."; else ok "Cancellati ${#dirs[@]} giochi."; fi
+    update_menu
+    sync_sd
+    scan_sd quiet
+}
+
 rename_game() {
     require_sd_rw
     local folder
@@ -1562,6 +1604,7 @@ show_help() {
     printf "  ${GREEN}%-30s${NC} %s\n" "add <file>"                "Aggiunge un gioco (.gdi .cdi .ccd .mds .iso .chd .zip .7z .rar)"
     printf "  ${GREEN}%-30s${NC} %s\n" "add-folder <cartella>"     "Aggiunge tutti i giochi di una cartella (anche sottocartelle)"
     printf "  ${GREEN}%-30s${NC} %s\n" "remove <numero>"           "Rimuove un gioco"
+    printf "  ${GREEN}%-30s${NC} %s\n" "remove-all"                "Cancella TUTTI i giochi (chiede conferma)"
     printf "  ${GREEN}%-30s${NC} %s\n" "rename <numero> \"Nome\""  "Rinomina un gioco nel menu"
     printf "  ${GREEN}%-30s${NC} %s\n" "search <testo>"            "Cerca un gioco per titolo"
     printf "  ${GREEN}%-30s${NC} %s\n" "sort"                      "Ordina i giochi alfabeticamente"
@@ -1606,6 +1649,7 @@ case "$cmd" in
     add)         [[ -n "${1:-}" ]] || die "File non specificato."; add_game "$1" ;;
     add-folder)  [[ -n "${1:-}" ]] || die "Cartella non specificata."; add_folder "$1" ;;
     remove)      remove_game "${1:-}" ;;
+    remove-all)  remove_all_games "${1:-}" ;;
     rename)      rename_game "${1:-}" "${2:-}" ;;
     reorder)     reorder_games ;;
     sort)        sort_games ;;
