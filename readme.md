@@ -30,7 +30,7 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 
 - **Niente più `sudo`**: tutti i comandi, compresi `init` e `menu`, funzionano come utente normale.
 - **Menu più fedele**: il file `LIST.INI` ha lo stesso formato di GD MENU Card Manager e riporta versione, data, regione e numero di disco reali di ogni gioco (i giochi su più dischi compaiono come "2/4" e non più come "1/1").
-- **Titoli ufficiali**: il nome mostrato nel menu viene letto dall'IP.BIN del gioco, anche nei CDI con tracce audio. I nomi file come `Capcom vs. SNK (USA)[RDC]` diventano `CAPCOM VS. SNK`. I titoli impostati a mano con `rename` non vengono mai toccati.
+- **Titoli ufficiali**: il nome mostrato nel menu viene letto dall'IP.BIN del gioco, anche nei CDI con tracce audio. I nomi file come `Nome Gioco (USA)[RDC]` diventano `NOME GIOCO`. I titoli impostati a mano con `rename` non vengono mai toccati.
 - **Import più affidabile**: corretti i formati CCD e MDS (prima non partivano su GDEMU), i GDI con spazi nei nomi delle tracce e le cartelle con tracce `.iso`. `add-folder` cerca anche nelle sottocartelle e non crea doppioni se rilanciato.
 - **Interruzioni sicure**: se una copia si interrompe (Ctrl+C, SD piena, cavo staccato) non restano giochi a metà nel menu; i residui vengono ripuliti al comando successivo.
 - **SD danneggiata**: se la SD diventa di sola lettura, SDream si ferma e spiega come ripararla con `fsck.fat`.
@@ -119,7 +119,7 @@ Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in s
 
 **`status`** — mostra SD impostata, spazio libero, filesystem, presenza di `gdmenu.tar.gz` e delle dipendenze.
 
-**`add <file>`** — aggiunge un singolo gioco nel primo numero libero. Accetta anche file `.chd` e archivi `.zip`, `.7z`, `.rar`. Titolo, regione, flag VGA e numero disco vengono letti dall'IP.BIN del gioco; se non è leggibile si usa il nome del file (es. `Soul Calibur (USA) [!].cdi` → `Soul Calibur`, regione USA).
+**`add <file>`** — aggiunge un singolo gioco nel primo numero libero. Accetta anche file `.chd` e archivi `.zip`, `.7z`, `.rar`. Titolo, regione, flag VGA e numero disco vengono letti dall'IP.BIN del gioco; se non è leggibile si usa il nome del file (es. `Nome Gioco (USA) [!].cdi` → `Nome Gioco`, regione USA).
 
 **`add-folder <cartella>`** — cerca ricorsivamente tutte le immagini nella cartella (file sciolti, una sottocartella per gioco, o misti), compresi CHD e archivi compressi, e le importa. Le tracce dei `.gdi` (anche se si chiamano `track03.iso`) non vengono scambiate per giochi, e i giochi già presenti sulla SD vengono saltati: puoi rilanciare il comando senza creare doppioni. Al termine mostra l'elenco degli eventuali giochi non importati.
 
@@ -129,13 +129,13 @@ Estrarre la SD senza smontarla può danneggiare il filesystem FAT (vedi "SD in s
 
 **`rename <numero> "Nome"`** — cambia il titolo mostrato nel menu.
 
-**`search <testo>`** — cerca i giochi il cui titolo contiene il testo indicato (es. `./sdream.sh search sonic`) e ne mostra il numero di cartella.
+**`search <testo>`** — cerca i giochi il cui titolo contiene il testo indicato (es. `./sdream.sh search nome`) e ne mostra il numero di cartella.
 
 **`sort`** — rinumera i giochi in ordine alfabetico di titolo, così compaiono in ordine anche nel menu. Usa solo rinomine, quindi è istantaneo.
 
 **`reorder`** — rinumera le cartelle da `02` senza buchi. Usa solo rinomine, quindi è istantaneo anche con SD piene.
 
-**`numbered`** — converte cartelle con un nome (es. `Sonic Adventure/`) in cartelle numerate, in coda a quelle esistenti, usando il nome come titolo.
+**`numbered`** — converte cartelle con un nome (es. `Nome Gioco/`) in cartelle numerate, in coda a quelle esistenti, usando il nome come titolo.
 
 **`menu`** — rigenera `LIST.INI` dentro `01/track01.iso`. Normalmente non serve: lo fanno già tutti i comandi che modificano la SD.
 
