@@ -36,7 +36,7 @@ Esistono alcuni tool per Windows ma non ho trovato nulla di davvero funzionante 
 - **SD danneggiata**: se la SD diventa di sola lettura, SDream si ferma e spiega come ripararla con `fsck.fat`.
 - **Nuovi comandi**: `eject` (smonta la SD in sicurezza), `status`, `read-ipbin`, `set-vga`, `version`.
 - **`reorder` e `numbered` istantanei**: le cartelle vengono rinominate invece di essere copiate.
-- **Formato CHD**: non è supportato da GDEMU; ora viene segnalato invece di essere copiato inutilmente.
+- **Formato CHD**: non è letto direttamente da GDEMU; nella 1.5.1 veniva segnalato e saltato, dalla 1.6.0 viene convertito automaticamente in GDI.
 
 **Aggiornare da una versione precedente**
 
