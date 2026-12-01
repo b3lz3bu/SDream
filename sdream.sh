@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SDREAM - by B3LZ3BU - rymstudio 2025/2026 - v1.5.1
+# SDREAM - by B3LZ3BU - rymstudio 2025/2026 - v1.6.0
 # Sito: https://www.rymstudio.it/sdream  -  Sorgenti: https://github.com/b3lz3bu/SDream
 # Gestisce file immagine Dreamcast per GDEMU da riga di comando (GDMenu).
 #
@@ -11,7 +11,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.1"
+VERSION="1.6.0"
 
 # ── Percorsi ─────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -27,6 +27,13 @@ MENU_ENGINE="gdmenu"
 
 # Formati riconosciuti, in ordine di preferenza
 IMAGE_EXTS=(gdi cdi mds ccd iso chd)
+# Archivi compressi che possono contenere giochi
+ARCHIVE_EXTS=(zip 7z rar)
+
+# Cartella di lavoro sul disco del PC (conversioni CHD, estrazione archivi).
+# Non si usa /tmp perché spesso è in RAM e un GDI estratto pesa più di 1 GB.
+WORK_BASE="${SDREAM_WORK_DIR:-${XDG_CACHE_HOME:-$_REAL_HOME/.cache}/sdream}"
+WORK_DIR=""
 
 # ── Colori (disattivati se l'output non è un terminale) ─────────────────────
 if [[ -t 1 ]]; then
@@ -53,6 +60,7 @@ TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sdream.XXXXXX")"
 on_exit() {
     local rc=$?
     rm -rf "$TEMP_DIR"
+    [[ -n "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
     # Se lanciato con sudo, restituisce la config all'utente reale
     if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && -d "$CONFIG_DIR" ]]; then
         chown -R "$SUDO_USER": "$CONFIG_DIR" 2>/dev/null || true
@@ -577,20 +585,20 @@ build_dup_index() {
 }
 
 # Aggiunge un singolo gioco. Ritorna 0 = aggiunto, 1 = errore, 2 = saltato
+# (già presente); add_archive ritorna anche 3 = archivio senza giochi
+# Per le immagini ottenute da un CHD o da un archivio:
+#   $2 = nome del file d'origine, $3 = sua dimensione (controllo doppioni,
+#   già fatto dal chiamante), $4 = tipo d'origine (CHD, ZIP...), $5 = voce
+#   dell'archivio
 add_one() {
-    local src="$1" filename ext size
+    local src="$1" orig="${2:-}" filename ext size
     filename=$(basename "$src")
     ext="${filename##*.}"; ext="${ext,,}"
 
-    if [[ "$ext" == "chd" ]]; then
-        warn "  GDEMU non supporta il formato CHD: '$filename' saltato."
-        warn "  Convertilo prima in GDI con: chdman extractcd -i \"$filename\" -o disc.gdi"
-        return 1
-    fi
-
     size=$(source_total_size "$src")
-    if [[ -n "${DUP_INDEX["$filename|$size"]:-}" ]]; then
-        warn "  Già presente nella cartella ${DUP_INDEX["$filename|$size"]}, salto."
+    local key_name="${orig:-$filename}" key_size="${3:-$size}"
+    if [[ -z "$orig" && -n "${DUP_INDEX["$key_name|$key_size"]:-}" ]]; then
+        warn "  Già presente nella cartella ${DUP_INDEX["$key_name|$key_size"]}, salto."
         return 2
     fi
 
@@ -618,9 +626,11 @@ add_one() {
 
     {
         echo "Title: "
-        echo "Original: $filename"
+        echo "Original: $key_name"
         echo "Type: ${ext^^}"
-        echo "Size: $size"
+        echo "Size: $key_size"
+        [[ -n "${4:-}" ]] && echo "Source: $4"
+        [[ -n "${5:-}" ]] && echo "Entry: $5"
         echo "Added: $(date '+%Y-%m-%d %H:%M')"
     } > "$tmp/info.txt"
 
@@ -629,8 +639,12 @@ add_one() {
     title=$(info_get "$tmp" Title)
     if is_generic_title "$title"; then
         title=$(clean_title "$filename")
-        # Nomi generici (es. "disc.gdi"): usa il nome della cartella sorgente
-        is_generic_title "$title" && title=$(clean_title "$(basename "$(dirname "$src")").x")
+        # Nomi generici (es. "disc.gdi"): usa il file d'origine (CHD/archivio)
+        # oppure il nome della cartella sorgente
+        if is_generic_title "$title"; then
+            if [[ -n "$orig" ]]; then title=$(clean_title "$orig")
+            else title=$(clean_title "$(basename "$(dirname "$src")").x"); fi
+        fi
         is_generic_title "$title" && title="Game $folder"
         info_set "$tmp" Title "$title"
         info_set "$tmp" TitleSource "file"
@@ -638,9 +652,226 @@ add_one() {
     write_name_txt "$tmp" "$title"
 
     mv -- "$tmp" "$SD_PATH/$folder" || { rm -rf -- "$tmp"; return 1; }
-    DUP_INDEX["$filename|$size"]="$folder"
+    DUP_INDEX["$key_name|$key_size"]="$folder"
     ok "  ✓ $folder: $title"
     return 0
+}
+
+# ── CHD e archivi compressi ──────────────────────────────────────────────────
+make_work_dir() {
+    [[ -n "$WORK_DIR" ]] && return 0
+    mkdir -p -- "$WORK_BASE" || die "Impossibile creare la cartella di lavoro '$WORK_BASE'."
+    # Residui di esecuzioni terminate in modo brusco (es. PC spento)
+    find "$WORK_BASE" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -mmin +720 \
+        -exec rm -rf {} + 2>/dev/null || true
+    WORK_DIR=$(mktemp -d "$WORK_BASE/run.XXXXXX")
+}
+
+# Spazio libero (byte) nella cartella di lavoro
+work_free() { df -B1 --output=avail "$WORK_BASE" 2>/dev/null | tail -n 1 | tr -d ' '; }
+
+# Converte un CHD di un GD-ROM in GDI dentro la cartella $2 (crea $2/disc.gdi)
+convert_chd() {
+    local src="$1" out="$2" name info need avail
+    name=$(basename "$src")
+    if ! command -v chdman &>/dev/null; then
+        warn "  Per convertire i CHD serve chdman. Installalo con: sudo apt install mame-tools"
+        return 1
+    fi
+    if ! info=$(chdman info -i "$src" 2>/dev/null); then
+        warn "  File CHD non leggibile o danneggiato: $name"
+        return 1
+    fi
+    if ! grep -q "CHGD" <<< "$info"; then
+        warn "  '$name' non contiene un GD-ROM ma un CD: GDEMU non può usarlo convertito in GDI."
+        warn "  Convertilo in CDI con un altro strumento e aggiungi il file .cdi."
+        return 1
+    fi
+    need=$(awk -F: '/^Logical size/ { gsub(/[^0-9]/, "", $2); print $2; exit }' <<< "$info")
+    avail=$(work_free)
+    if [[ "$need" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ ]] && (( need + 1048576 > avail )); then
+        warn "  Spazio insufficiente sul PC per la conversione: servono $(format_size "$need") in '$WORK_BASE'."
+        return 1
+    fi
+    msg "  Conversione CHD → GDI (può richiedere qualche minuto)..."
+    if ! chdman extractcd -f -i "$src" -o "$out/disc.gdi" > "$out/chdman.log" 2>&1; then
+        warn "  Conversione fallita:"
+        tr '\r' '\n' < "$out/chdman.log" | grep -v '^[[:space:]]*$' | tail -n 3 | sed 's/^/    /' >&2
+        return 1
+    fi
+    rm -f -- "$out/chdman.log"
+    [[ -f "$out/disc.gdi" ]] || { warn "  Conversione fallita: GDI non creato."; return 1; }
+}
+
+# Programma per aprire un archivio (7z gestisce zip, 7z e quasi sempre rar)
+archive_tool() {
+    local ext="${1##*.}"; ext="${ext,,}"
+    if [[ "$ext" == "rar" ]] && command -v unrar &>/dev/null; then echo unrar; return 0; fi
+    command -v 7z &>/dev/null && { echo 7z; return 0; }
+    [[ "$ext" == "zip" ]] && command -v unzip &>/dev/null && { echo unzip; return 0; }
+    return 1
+}
+
+# Elenca il contenuto di un archivio: una riga "dimensione|percorso" per file
+archive_list() {
+    local src="$1" tool="$2"
+    case "$tool" in
+        7z)    7z l -ba -slt -- "$src" 2>/dev/null | awk '
+                   /^Path = /       { p = substr($0, 8) }
+                   /^Folder = \+/ || /^Attributes = D/ { p = "" }
+                   /^Size = /       { s = substr($0, 8) }
+                   /^$/             { if (p != "") print s "|" p; p = ""; s = 0 }
+                   END              { if (p != "") print s "|" p }' ;;
+        unrar) unrar lt -- "$src" 2>/dev/null | awk '
+                   /^[[:space:]]*Name: /  { sub(/^[[:space:]]*Name: /, ""); p = $0 }
+                   /^[[:space:]]*Type: /  { t = $2 }
+                   /^[[:space:]]*Size: /  { if (t == "File") print $2 "|" p }' ;;
+        unzip) unzip -Z1 -- "$src" 2>/dev/null | awk '!/\/$/ { print "0|" $0 }' ;;
+    esac
+}
+
+archive_extract() {
+    local src="$1" tool="$2" out="$3"
+    case "$tool" in
+        7z)    7z x -y -bd -o"$out" -- "$src" > /dev/null ;;
+        unrar) unrar x -o+ -idq -- "$src" "$out/" > /dev/null ;;
+        unzip) unzip -q -o -- "$src" -d "$out" ;;
+    esac
+}
+
+# Immagini Dreamcast in una cartella (ricorsivo), separate da NUL.
+# Esclude le tracce citate dai .gdi (es. track03.iso) e, se indicato, i file
+# sotto il percorso $2 (la SD stessa). $3 = "archivi" include zip/7z/rar.
+collect_images() {
+    local dir="$1" exclude="${2:-}" with_archives="${3:-}" f
+    local -a found=() pat=()
+    local ext
+    for ext in "${IMAGE_EXTS[@]}"; do pat+=(-o -iname "*.$ext"); done
+    if [[ -n "$with_archives" ]]; then
+        for ext in "${ARCHIVE_EXTS[@]}"; do pat+=(-o -iname "*.$ext"); done
+    fi
+    mapfile -d '' found < <(find "$dir" -type f \( "${pat[@]:1}" \) -print0 | sort -zV)
+
+    local -A referenced=()
+    local num lba type sec path rest
+    for f in "${found[@]}"; do
+        if [[ "${f,,}" == *.gdi ]]; then
+            while IFS='|' read -r num lba type sec path rest; do
+                [[ -f "$path" ]] && referenced["$(readlink -f "$path")"]=1
+            done < <(gdi_tracks "$f")
+        fi
+    done
+    for f in "${found[@]}"; do
+        [[ -n "${referenced["$(readlink -f "$f")"]:-}" ]] && continue
+        [[ -n "$exclude" && "$(readlink -f "$f")" == "$exclude"/* ]] && continue
+        # Archivi RAR in più parti: si apre solo la prima
+        [[ "${f,,}" =~ \.part0*([2-9]|[1-9][0-9]+)\.rar$ ]] && continue
+        printf '%s\0' "$f"
+    done
+    return 0
+}
+
+# Importa un gioco contenuto in un CHD
+add_chd() {
+    local src="$1" name size w rc=0
+    name=$(basename "$src"); size=$(file_size "$src")
+    if [[ -n "${DUP_INDEX["$name|$size"]:-}" ]]; then
+        warn "  Già presente nella cartella ${DUP_INDEX["$name|$size"]}, salto."
+        return 2
+    fi
+    make_work_dir
+    w=$(mktemp -d "$WORK_DIR/chd.XXXXXX")
+    if convert_chd "$src" "$w"; then
+        add_one "$w/disc.gdi" "$name" "$size" "CHD" || rc=$?
+    else
+        rc=1
+    fi
+    rm -rf -- "$w"
+    return $rc
+}
+
+# Importa i giochi contenuti in un archivio zip/7z/rar
+add_archive() {
+    local src="$1" name size ext tool
+    name=$(basename "$src"); size=$(file_size "$src")
+    ext="${name##*.}"; ext="${ext^^}"
+    if [[ -n "${DUP_INDEX["$name|$size"]:-}" ]]; then
+        warn "  Già presente nella cartella ${DUP_INDEX["$name|$size"]}, salto."
+        return 2
+    fi
+    if ! tool=$(archive_tool "$name"); then
+        warn "  Per aprire gli archivi serve 7z. Installalo con: sudo apt install p7zip-full"
+        return 1
+    fi
+
+    # Controllo del contenuto prima di estrarre: evita di scompattare archivi
+    # che non c'entrano nulla con il Dreamcast
+    local listing total
+    listing=$(archive_list "$src" "$tool" || true)
+    if ! grep -qiE '\.(gdi|cdi|iso|ccd|mds|chd)$' <<< "$listing"; then
+        warn "  Nessuna immagine Dreamcast nell'archivio, ignorato."
+        return 3
+    fi
+    total=$(awk -F'|' '{ s += $1 } END { printf "%.0f", s }' <<< "$listing")
+    make_work_dir
+    local avail
+    avail=$(work_free)
+    if [[ "$avail" =~ ^[0-9]+$ ]] && (( total + 1048576 > avail )); then
+        warn "  Spazio insufficiente sul PC per estrarre l'archivio: servono $(format_size "$total") in '$WORK_BASE'."
+        return 1
+    fi
+
+    local w rc=0
+    w=$(mktemp -d "$WORK_DIR/arc.XXXXXX")
+    msg "  Estrazione dell'archivio ($(format_size "$total"))..."
+    if ! archive_extract "$src" "$tool" "$w"; then
+        warn "  Estrazione fallita (archivio danneggiato o protetto da password?)."
+        rm -rf -- "$w"
+        return 1
+    fi
+
+    local -a imgs=()
+    mapfile -d '' imgs < <(collect_images "$w")
+    if (( ${#imgs[@]} == 0 )); then
+        warn "  Nessuna immagine Dreamcast utilizzabile nell'archivio."
+        rm -rf -- "$w"
+        return 1
+    fi
+
+    local f entry r added=0 failed=0
+    for f in "${imgs[@]}"; do
+        entry="${f#"$w"/}"
+        (( ${#imgs[@]} > 1 )) && msg "  ↳ $entry"
+        r=0
+        if [[ "${f,,}" == *.chd ]]; then
+            local cw
+            cw=$(mktemp -d "$WORK_DIR/chd.XXXXXX")
+            if convert_chd "$f" "$cw"; then
+                add_one "$cw/disc.gdi" "$name" "$size" "$ext+CHD" "$entry" || r=$?
+            else
+                r=1
+            fi
+            rm -rf -- "$cw"
+        else
+            add_one "$f" "$name" "$size" "$ext" "$entry" || r=$?
+        fi
+        if (( r == 0 )); then added=$(( added + 1 )); else failed=$(( failed + 1 )); fi
+    done
+    rm -rf -- "$w"
+
+    (( failed > 0 && added > 0 )) && warn "  Attenzione: $failed giochi dell'archivio non importati."
+    (( added > 0 )) && return 0
+    return 1
+}
+
+# Importa una sorgente qualsiasi: immagine, CHD o archivio
+add_source() {
+    local ext="${1##*.}"
+    case "${ext,,}" in
+        chd)        add_chd "$1" ;;
+        zip|7z|rar) add_archive "$1" ;;
+        *)          add_one "$1" ;;
+    esac
 }
 
 # ── Recupero operazioni interrotte ───────────────────────────────────────────
@@ -770,8 +1001,9 @@ add_game() {
 
     msg "Aggiunta di '$(basename "$file")'..."
     local rc=0
-    add_one "$file" || rc=$?
+    add_source "$file" || rc=$?
     (( rc == 1 )) && die "Impossibile aggiungere il gioco."
+    (( rc == 3 )) && die "L'archivio non contiene giochi Dreamcast."
     (( rc == 0 )) && update_menu
     sync_sd
     scan_sd quiet
@@ -789,45 +1021,28 @@ add_folder() {
     recover_pending
     msg "Analisi di '$source_dir'..."
 
-    local -a found=() units=()
+    local -a units=()
     local f
-    mapfile -d '' found < <(find "$source_dir" -type f \( \
-        -iname '*.gdi' -o -iname '*.cdi' -o -iname '*.iso' -o \
-        -iname '*.ccd' -o -iname '*.mds' -o -iname '*.chd' \) -print0 | sort -zV)
-
-    # Le tracce citate dai .gdi (es. track03.iso) non sono giochi a sé
-    local -A referenced=()
-    local num lba type sec path rest
-    for f in "${found[@]}"; do
-        if [[ "${f,,}" == *.gdi ]]; then
-            while IFS='|' read -r num lba type sec path rest; do
-                [[ -f "$path" ]] && referenced["$(readlink -f "$path")"]=1
-            done < <(gdi_tracks "$f")
-        fi
-    done
-    for f in "${found[@]}"; do
-        [[ -n "${referenced["$(readlink -f "$f")"]:-}" ]] && continue
-        [[ "$(readlink -f "$f")" == "$sd_real"/* ]] && continue
-        units+=("$f")
-    done
+    mapfile -d '' units < <(collect_images "$source_dir" "$sd_real" archivi)
 
     local total=${#units[@]}
     (( total == 0 )) && die "Nessuna immagine Dreamcast trovata in '$source_dir'."
 
-    ok "Trovati $total giochi da importare."
+    ok "Trovati $total file da importare (immagini, CHD o archivi)."
     echo ""
     build_dup_index
 
-    local added=0 skipped=0 failed=0 i rc
+    local added=0 skipped=0 failed=0 ignored=0 i rc
     local -a failed_list=()
     for (( i = 0; i < total; i++ )); do
         f="${units[$i]}"
         msg "[$(( i + 1 ))/$total] ${f#"$source_dir"/}"
         rc=0
-        add_one "$f" || rc=$?
+        add_source "$f" || rc=$?
         case $rc in
             0) added=$(( added + 1 )) ;;
             2) skipped=$(( skipped + 1 )) ;;
+            3) ignored=$(( ignored + 1 )) ;;
             *) sd_is_readonly && sd_fail
                failed=$(( failed + 1 )); failed_list+=("${f#"$source_dir"/}") ;;
         esac
@@ -836,6 +1051,7 @@ add_folder() {
     echo ""
     ok "Importati: $added"
     (( skipped > 0 )) && warn "Già presenti (saltati): $skipped"
+    (( ignored > 0 )) && warn "Archivi senza giochi Dreamcast (ignorati): $ignored"
     if (( failed > 0 )); then
         warn "Non importati: $failed"
         for f in "${failed_list[@]}"; do warn "  - $f"; done
@@ -863,6 +1079,48 @@ remove_game() {
     sync_sd
     scan_sd quiet
     msg "Suggerimento: usa '$0 reorder' per eliminare il buco nella numerazione."
+}
+
+# Cancella tutti i giochi dalla SD (cartelle 02, 03, ...). Il menu (01) e
+# GDEMU.ini restano: la SD è subito pronta per nuovi 'add'.
+# Chiede di digitare CANCELLA; con --yes non chiede (per uso negli script).
+remove_all_games() {
+    require_sd_rw
+    local -a dirs=()
+    mapfile -t dirs < <(list_game_dirs | awk '$0 != "01"')
+    if (( ${#dirs[@]} == 0 )); then
+        ok "Nessun gioco sulla SD."
+        return 0
+    fi
+
+    local d total=0
+    for d in "${dirs[@]}"; do
+        total=$(( total + $(du -sk "$SD_PATH/$d" | awk '{print $1}') ))
+    done
+    echo ""
+    warn "ATTENZIONE: verranno cancellati TUTTI i ${#dirs[@]} giochi della SD ($(format_size $(( total * 1024 ))))."
+    warn "Il menu (cartella 01) e GDEMU.ini restano. L'operazione non si può annullare."
+
+    if [[ "${1:-}" != "--yes" ]]; then
+        [[ -t 0 ]] || die "Conferma impossibile senza terminale: usa '$0 remove-all --yes'."
+        local answer=""
+        read -r -p "Per confermare scrivi CANCELLA (in maiuscolo) e premi Invio: " answer || true
+        if [[ "$answer" != "CANCELLA" ]]; then
+            ok "Annullato: nessun gioco cancellato."
+            return 0
+        fi
+    fi
+
+    msg "Cancellazione in corso..."
+    for d in "${dirs[@]}"; do
+        rm -rf -- "${SD_PATH:?}/$d" 2>/dev/null || sd_fail "$SD_PATH/$d"
+    done
+    # Residui di operazioni interrotte
+    find "$SD_PATH" -mindepth 1 -maxdepth 1 -type d -name '.sdream_*' -exec rm -rf {} + 2>/dev/null || true
+    if (( ${#dirs[@]} == 1 )); then ok "Cancellato 1 gioco."; else ok "Cancellati ${#dirs[@]} giochi."; fi
+    update_menu
+    sync_sd
+    scan_sd quiet
 }
 
 rename_game() {
@@ -915,6 +1173,74 @@ reorder_games() {
     update_menu
     sync_sd
     scan_sd quiet
+}
+
+# Rinumera i giochi in ordine alfabetico di titolo (02 = primo).
+# A parità di titolo (giochi su più dischi) ordina per numero di disco.
+# Come 'reorder' usa solo rinomine: istantaneo anche con SD piene.
+sort_games() {
+    require_sd_rw
+    recover_pending
+    msg "Ordinamento alfabetico dei giochi..."
+
+    local -a dirs=()
+    local d title disc
+    while IFS= read -r d; do
+        [[ "$d" == "01" ]] && continue
+        title=$(menu_title "$(game_title "$SD_PATH/$d")")
+        disc=$(info_get "$SD_PATH/$d" Disc); disc="${disc%%/*}"
+        [[ "$disc" =~ ^[0-9]+$ ]] || disc=1
+        printf '%s\t%05d\t%s\n' "$title" "$(( 10#$disc ))" "$d"
+    done < <(list_game_dirs) > "$TEMP_DIR/sort_list"
+    mapfile -t dirs < <(LC_ALL=C sort -t $'\t' -k1,1 -k2,2 -k3,3n "$TEMP_DIR/sort_list" | cut -f3)
+
+    local i=2 target moved=0
+    for d in "${dirs[@]}"; do
+        target=$(format_folder_num "$i")
+        if [[ "$d" != "$target" ]]; then
+            mv -- "$SD_PATH/$d" "$SD_PATH/.sdream_reorder_$target"
+            moved=$(( moved + 1 ))
+        fi
+        i=$(( i + 1 ))
+    done
+    recover_pending 2>/dev/null   # seconda fase: .sdream_reorder_NN → NN
+
+    if (( moved == 0 )); then
+        ok "I giochi sono già in ordine alfabetico."
+        return 0
+    fi
+    ok "Ordinamento completato ($moved cartelle spostate)."
+    update_menu
+    sync_sd
+    list_games
+}
+
+# Cerca un gioco per titolo (senza distinguere maiuscole e punteggiatura)
+search_games() {
+    local query="$*"
+    [[ -n "$query" ]] || die "Uso: $0 search <testo da cercare>"
+    scan_sd quiet
+    local q qk number path title type size size_str file found=0
+    q="${query,,}"; qk=$(title_key "$query")
+    while IFS='|' read -r number path title type size size_str file; do
+        [[ "$number" == "01" ]] && continue
+        if [[ "${title,,}" == *"$q"* || ( -n "$qk" && "$(title_key "$title")" == *"$qk"* ) ]]; then
+            if (( found == 0 )); then
+                echo ""
+                printf "${BOLD}${CYAN}%-5s %-42s %-10s %-6s${NC}\n" "#" "TITOLO" "DIM." "TIPO"
+                printf '%0.s─' {1..67}; echo ""
+            fi
+            printf "%-5s %-42s %-10s %-6s\n" "$number" "${title:0:40}" "$size_str" "$type"
+            found=$(( found + 1 ))
+        fi
+    done < "$GAMES_LIST_FILE"
+    echo ""
+    if (( found == 0 )); then
+        warn "Nessun gioco trovato per '$query'."
+    else
+        ok "Trovati: $found"
+    fi
+    return 0
 }
 
 # Converte cartelle con nomi non numerici (es. "Sonic Adventure") in cartelle
@@ -1247,6 +1573,18 @@ show_status() {
     local t missing=""
     for t in isoinfo genisoimage python3; do command -v "$t" &>/dev/null || missing+=" $t"; done
     [[ -n "$missing" ]] && echo -e "  ${RED}Mancano:${NC}      $missing  (sudo apt install genisoimage python3)"
+    if command -v chdman &>/dev/null; then
+        echo -e "  ${GREEN}CHD:${NC}           supportati (chdman)"
+    else
+        echo -e "  ${YELLOW}CHD:${NC}           non supportati (sudo apt install mame-tools)"
+    fi
+    if command -v 7z &>/dev/null; then
+        echo -e "  ${GREEN}Archivi:${NC}       zip, 7z, rar (7z)"
+    elif command -v unzip &>/dev/null; then
+        echo -e "  ${YELLOW}Archivi:${NC}       solo zip (sudo apt install p7zip-full per 7z e rar)"
+    else
+        echo -e "  ${YELLOW}Archivi:${NC}       non supportati (sudo apt install p7zip-full)"
+    fi
     echo ""
 }
 
@@ -1263,10 +1601,13 @@ show_help() {
     printf "  ${GREEN}%-30s${NC} %s\n" "eject"                     "Smonta la SD in sicurezza prima di estrarla"
     echo ""
     echo -e "${BOLD}  Gestione giochi:${NC}"
-    printf "  ${GREEN}%-30s${NC} %s\n" "add <file>"                "Aggiunge un gioco (.gdi .cdi .ccd .mds .iso)"
+    printf "  ${GREEN}%-30s${NC} %s\n" "add <file>"                "Aggiunge un gioco (.gdi .cdi .ccd .mds .iso .chd .zip .7z .rar)"
     printf "  ${GREEN}%-30s${NC} %s\n" "add-folder <cartella>"     "Aggiunge tutti i giochi di una cartella (anche sottocartelle)"
     printf "  ${GREEN}%-30s${NC} %s\n" "remove <numero>"           "Rimuove un gioco"
+    printf "  ${GREEN}%-30s${NC} %s\n" "remove-all"                "Cancella TUTTI i giochi (chiede conferma)"
     printf "  ${GREEN}%-30s${NC} %s\n" "rename <numero> \"Nome\""  "Rinomina un gioco nel menu"
+    printf "  ${GREEN}%-30s${NC} %s\n" "search <testo>"            "Cerca un gioco per titolo"
+    printf "  ${GREEN}%-30s${NC} %s\n" "sort"                      "Ordina i giochi alfabeticamente"
     printf "  ${GREEN}%-30s${NC} %s\n" "reorder"                   "Rinumera le cartelle senza buchi"
     printf "  ${GREEN}%-30s${NC} %s\n" "numbered"                  "Converte cartelle con nome in cartelle numerate"
     printf "  ${GREEN}%-30s${NC} %s\n" "fix-titles"                "Ripara titoli mancanti o non validi"
@@ -1278,13 +1619,14 @@ show_help() {
     echo "    $0 set-sd /media/\$USER/DREAMCAST"
     echo "    $0 init"
     echo "    $0 add-folder ~/Giochi/Dreamcast"
-    echo "    $0 rename 04 \"Street Fighter III 3rd Strike\""
+    echo "    $0 rename 04 \"Nome Gioco\""
     echo ""
     echo -e "${BOLD}  Note:${NC}"
     echo "    · Non serve più sudo per nessun comando"
     echo "    · La cartella 01 è riservata al menu"
     echo "    · gdmenu.tar.gz va messo accanto allo script, nella cartella corrente o in ~/.gdemu_mini"
     echo "    · Dipendenze: genisoimage (fornisce anche isoinfo), python3"
+    echo "    · Facoltative: mame-tools (CHD), p7zip-full (archivi zip/7z/rar)"
     echo ""
 }
 
@@ -1307,8 +1649,11 @@ case "$cmd" in
     add)         [[ -n "${1:-}" ]] || die "File non specificato."; add_game "$1" ;;
     add-folder)  [[ -n "${1:-}" ]] || die "Cartella non specificata."; add_folder "$1" ;;
     remove)      remove_game "${1:-}" ;;
+    remove-all)  remove_all_games "${1:-}" ;;
     rename)      rename_game "${1:-}" "${2:-}" ;;
     reorder)     reorder_games ;;
+    sort)        sort_games ;;
+    search|find) search_games "$@" ;;
     numbered)    convert_to_numbered ;;
     menu)        require_sd_rw; update_menu; sync_sd ;;
     fix-titles)  fix_titles ;;
